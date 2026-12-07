@@ -36,7 +36,10 @@ namespace uWS {
 template <class USERDATA>
 struct HttpRouter {
     static constexpr std::string_view ANY_METHOD_TOKEN = "*";
-    static const uint32_t HIGH_PRIORITY = 0xd0000000, MEDIUM_PRIORITY = 0xe0000000, LOW_PRIORITY = 0xf0000000;
+    /* Not a method, and with its space it cannot be parsed as one: the tree of the early handlers,
+     * tried before the method tree and for every method */
+    static constexpr std::string_view EARLY_METHOD_TOKEN = " early";
+    static const uint32_t EARLY_PRIORITY = 0xc0000000, HIGH_PRIORITY = 0xd0000000, MEDIUM_PRIORITY = 0xe0000000, LOW_PRIORITY = 0xf0000000;
 
 private:
     USERDATA userData;
@@ -63,6 +66,9 @@ private:
         Node(std::string name) : name(name) {}
     } root = {"rootNode"};
 
+    /* The method node of the early handlers, null when there are none */
+    Node *earlyNode = nullptr;
+
     /* Sort wildcards after alphanum */
     int lexicalOrder(std::string &name) {
         if (!name.length()) {
@@ -78,7 +84,7 @@ private:
     }
 
     /* Advance from parent to child, adding child if necessary */
-    Node *getNode(Node *parent, std::string child, bool isHighPriority) {
+    Node *getNode(Node *parent, std::string child, bool isHighPriority, bool wildcardsFirst = false) {
         for (std::unique_ptr<Node> &node : parent->children) {
             if (node->name == child && node->isHighPriority == isHighPriority) {
                 return node.get();
@@ -88,10 +94,15 @@ private:
         /* Insert sorted, but keep order if parent is root (we sort methods by priority elsewhere) */
         std::unique_ptr<Node> newNode(new Node(child));
         newNode->isHighPriority = isHighPriority;
-        return parent->children.emplace(std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [parent, this](auto &a, auto &b) {
+        return parent->children.emplace(std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [parent, wildcardsFirst, this](auto &a, auto &b) {
 
             if (a->isHighPriority != b->isHighPriority) {
                 return a->isHighPriority;
+            }
+
+            /* The early tree is sorted the other way around: wildcards, parameters, then alphanum */
+            if (wildcardsFirst) {
+                return lexicalOrder(a->name) < lexicalOrder(b->name);
             }
 
             return b->name.length() && (parent != &root) && (lexicalOrder(b->name) < lexicalOrder(a->name));
@@ -259,11 +270,18 @@ public:
         setUrl(url);
         routeParameters.reset();
 
+        /* Early handlers come before the method, whatever the method */
+        if (earlyNode) [[unlikely]] {
+            if (executeHandlers(earlyNode, 0, userData)) {
+                return true;
+            }
+        }
+
         /* Begin by finding the method node */
         for (auto &p : root.children) {
             if (p->name == method) {
-                /* Then route the url */
-                if (executeHandlers(p.get(), 0, userData)) {
+                /* Then route the url (the early tree is not a method, it was done above) */
+                if (p.get() != earlyNode && executeHandlers(p.get(), 0, userData)) {
                     return true;
                 } else {
                     break;
@@ -275,7 +293,9 @@ public:
         if (root.children.empty()) [[unlikely]] {
             return false;
         }
-        return executeHandlers(root.children.back().get(), 0, userData);
+        /* The any node is culled when it has no handlers, and the early tree is not it */
+        Node *last = root.children.back().get();
+        return last != earlyNode && executeHandlers(last, 0, userData);
     }
 
     /* Adds the corresponding entires in matching tree and handler list */
@@ -286,6 +306,9 @@ public:
         for (std::string method : methods) {
             /* Lookup method */
             Node *node = getNode(&root, method, false);
+            if (priority == EARLY_PRIORITY) {
+                earlyNode = node;
+            }
             /* Iterate over all segments */
             setUrl(pattern);
             for (int i = 0; !getUrlSegment(i).second; i++) {
@@ -294,7 +317,7 @@ public:
                     /* Parameter routes must be named only : */
                     strippedSegment = ":";
                 }
-                node = getNode(node, strippedSegment, priority == HIGH_PRIORITY);
+                node = getNode(node, strippedSegment, priority == HIGH_PRIORITY, priority == EARLY_PRIORITY);
             }
             /* Insert handler in order sorted by priority (most significant 1 byte) */
             node->handlers.insert(std::upper_bound(node->handlers.begin(), node->handlers.end(), (uint32_t) (priority | handlers.size())), (uint32_t) (priority | handlers.size()));
@@ -345,6 +368,9 @@ public:
 
             /* If we have no children and no handlers, remove us from the parent->children list */
             if (!node->handlers.size() && !node->children.size()) {
+                if (node == earlyNode) {
+                    earlyNode = nullptr;
+                }
                 parent->children.erase(std::find_if(parent->children.begin(), parent->children.end(), [node](const std::unique_ptr<Node> &a) {
                     return a.get() == node;
                 }));

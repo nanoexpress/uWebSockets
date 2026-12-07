@@ -450,7 +450,7 @@ public:
             methods = {method};
         }
 
-        uint32_t priority = method == "*" ? httpContextData->currentRouter->LOW_PRIORITY : (upgrade ? httpContextData->currentRouter->HIGH_PRIORITY : httpContextData->currentRouter->MEDIUM_PRIORITY);
+        uint32_t priority = method == httpContextData->currentRouter->EARLY_METHOD_TOKEN ? httpContextData->currentRouter->EARLY_PRIORITY : method == "*" ? httpContextData->currentRouter->LOW_PRIORITY : (upgrade ? httpContextData->currentRouter->HIGH_PRIORITY : httpContextData->currentRouter->MEDIUM_PRIORITY);
 
         /* If we are passed nullptr then remove this */
         if (!handler) {
