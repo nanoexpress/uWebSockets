@@ -567,6 +567,27 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* The router handlers are currently added to, and the one of a server name. Opaque, only good
+     * as a key */
+    void *getRouter() {
+        return httpContext->getSocketContextData()->currentRouter;
+    }
+
+    void *getRouter(std::string hostname_pattern) {
+        return us_socket_context_find_server_name_userdata(SSL, (struct us_socket_context_t *) httpContext, hostname_pattern.c_str());
+    }
+
+    /* A handler that runs before those of get, post, any and so on (a WebSocket upgrade included), for
+     * every method. All that match run: at every segment of the url a wildcard before a parameter
+     * before a static one. One that does not respond calls req->setYield(true) to let the request go
+     * on to the next handler */
+    TemplatedApp &&use(std::string pattern, MoveOnlyFunction<void(HttpResponse<SSL> *, HttpRequest *)> &&handler) {
+        if (httpContext) {
+            httpContext->onHttp(std::string(HttpRouter<int>::EARLY_METHOD_TOKEN), pattern, std::move(handler));
+        }
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     /* Host, port, callback */
     TemplatedApp &&listen(std::string host, int port, MoveOnlyFunction<void(us_listen_socket_t *)> &&handler) {
         if (!host.length()) {

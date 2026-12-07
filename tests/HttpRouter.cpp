@@ -439,6 +439,100 @@ void testParameters() {
     assert(result == "GLWGPW");
 }
 
+/* Early handlers run before the method, the widest pattern first */
+void testEarly() {
+    std::cout << "TestEarly" << std::endl;
+    uWS::HttpRouter<int> r;
+    std::string result;
+    std::string early(r.EARLY_METHOD_TOKEN);
+
+    r.add({"GET"}, "/get/user", [&result](auto *h) {
+        result += "R";
+        return true;
+    });
+
+    r.add({"*"}, "/*", [&result](auto *h) {
+        result += "A";
+        return true;
+    });
+
+    /* Without any, routing is as before */
+    r.route("GET", "/get/user");
+    assert(result == "R");
+    result.clear();
+
+    /* Added most specific first, run widest first */
+    r.add({early}, "/get/user", [&result](auto *h) {
+        result += "3";
+        return false;
+    }, r.EARLY_PRIORITY);
+
+    r.add({early}, "/get/*", [&result](auto *h) {
+        result += "2";
+        return false;
+    }, r.EARLY_PRIORITY);
+
+    r.add({early}, "/*", [&result](auto *h) {
+        result += "x";
+        return false;
+    }, r.EARLY_PRIORITY);
+
+    /* A pattern has one, the last added */
+    r.add({early}, "/*", [&result](auto *h) {
+        result += "1";
+        return false;
+    }, r.EARLY_PRIORITY);
+
+    r.route("GET", "/get/user");
+    assert(result == "123R");
+    result.clear();
+
+    /* Whatever the method */
+    r.route("POST", "/get/other");
+    assert(result == "12A");
+    result.clear();
+
+    /* It is not a method */
+    r.route(r.EARLY_METHOD_TOKEN, "/x");
+    assert(result == "1A");
+    result.clear();
+
+    /* One that does not yield ends the routing */
+    r.add({early}, "/stop/*", [&result](auto *h) {
+        result += "S";
+        return true;
+    }, r.EARLY_PRIORITY);
+
+    r.route("GET", "/stop/here");
+    assert(result == "1S");
+    result.clear();
+
+    /* Removed, down to an empty tree */
+    assert(r.remove(early, "/*", r.EARLY_PRIORITY));
+    assert(!r.remove(early, "/*", r.EARLY_PRIORITY));
+    r.route("GET", "/get/user");
+    assert(result == "23R");
+    result.clear();
+
+    assert(r.remove(early, "/get/*", r.EARLY_PRIORITY));
+    assert(r.remove(early, "/get/user", r.EARLY_PRIORITY));
+    assert(r.remove(early, "/stop/*", r.EARLY_PRIORITY));
+    r.route("GET", "/get/user");
+    r.route("GET", "/stop/here");
+    assert(result == "RA");
+    result.clear();
+
+    /* With the any node culled the early tree is the last method node: it still runs once */
+    assert(r.remove("*", "/*", r.LOW_PRIORITY));
+    r.add({early}, "/*", [&result](auto *h) {
+        result += "1";
+        return false;
+    }, r.EARLY_PRIORITY);
+    r.route("GET", "/get/user");
+    r.route("POST", "/get/user");
+    assert(result == "1R1");
+}
+
 #include <chrono>
 
 void testPerformance() {
@@ -471,5 +565,6 @@ int main() {
     testUpgrade();
     testBugReports();
     testParameters();
+    testEarly();
     testPerformance();
 }
