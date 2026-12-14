@@ -21,6 +21,7 @@
 #include <map>
 #include <vector>
 #include <cstring>
+#include <cstdint>
 #include <string_view>
 #include <string>
 #include <algorithm>
@@ -30,6 +31,12 @@
 #include <iostream>
 
 #include "MoveOnlyFunction.h"
+
+#if defined(__GNUC__)
+#define UWS_ROUTER_NOINLINE __attribute__((noinline))
+#else
+#define UWS_ROUTER_NOINLINE
+#endif
 
 namespace uWS {
 
@@ -58,16 +65,132 @@ private:
 
     /* The matching tree */
     struct Node {
-        std::string name;
-        std::vector<std::unique_ptr<Node>> children;
+        /* What matching a segment needs of every child, in matching order and in one array: a child is
+         * dereferenced only once its kind and length match. Mirrors children as of the last indexChildren */
+        struct ChildKey {
+            Node *node;
+            uint32_t length;
+            uint8_t kind;
+        };
+        std::vector<ChildKey> keys;
         std::vector<uint32_t> handlers;
         bool isHighPriority;
+        /* Whether staticRuns has any run */
+        bool isIndexed = false;
+        /* Whether the node is in staleNodes */
+        bool isStale = false;
+        std::string name;
+        std::vector<std::unique_ptr<Node>> children;
+
+        /* Hash index of the long runs of static children, so that matching a segment does not scan them */
+        struct StaticRun {
+            uint32_t begin, end, mask;
+            /* Open addressing. A slot holds what tells a child from the segment without a load from the
+             * child: the hash and the length of its name. An empty slot has no node */
+            struct Slot {
+                Node *node;
+                uint32_t hash, length;
+            };
+            std::vector<Slot> slots;
+        };
+        std::vector<StaticRun> staticRuns;
 
         Node(std::string name) : name(name) {}
     } root = {"rootNode"};
 
+    /* Static runs shorter than this are scanned */
+    static const unsigned int STATIC_RUN_INDEX_THRESHOLD = 6;
+
+    static bool isStatic(const Node *node) {
+        return !node->name.length() || (node->name[0] != '*' && node->name[0] != ':');
+    }
+
+    enum : uint8_t {
+        STATIC_NODE,
+        PARAMETER_NODE,
+        WILDCARD_NODE
+    };
+
+    static uint32_t hashSegment(std::string_view segment) {
+        const char *p = segment.data();
+        size_t n = segment.length();
+        uint64_t h = 0;
+        if (n >= 8) {
+            /* The first and the last 8 bytes cover up to 16 without a loop; longer names add what is between */
+            uint64_t a, b;
+            memcpy(&a, p, 8);
+            memcpy(&b, p + n - 8, 8);
+            h = (a * 0x9E3779B97F4A7C15ull) ^ b;
+            for (size_t i = 8; i + 8 < n; i += 8) {
+                memcpy(&a, p + i, 8);
+                h = (h ^ a) * 0x9E3779B97F4A7C15ull;
+            }
+        } else if (n >= 4) {
+            uint32_t a, b;
+            memcpy(&a, p, 4);
+            memcpy(&b, p + n - 4, 4);
+            h = a | ((uint64_t) b << 32);
+        } else if (n) {
+            h = (unsigned char) p[0] | ((uint32_t) (unsigned char) p[n >> 1] << 8) | ((uint32_t) (unsigned char) p[n - 1] << 16);
+        }
+        /* Fold first: names often differ in their last bytes only, the high ones here, and a product
+         * carries a difference upwards only */
+        h ^= n;
+        h = (h ^ (h >> 32)) * 0x9E3779B97F4A7C15ull;
+        return (uint32_t) (h >> 32);
+    }
+
+    /* Brings keys and staticRuns up to date with children. A run is consecutive static children of one
+     * priority: their names are unique, so at most one of them matches a segment */
+    void indexChildren(Node *node) {
+        node->staticRuns.clear();
+        node->keys.clear();
+        node->isStale = false;
+        uint32_t n = (uint32_t) node->children.size();
+        for (std::unique_ptr<Node> &child : node->children) {
+            node->keys.push_back({child.get(), (uint32_t) child->name.length(), uint8_t(isStatic(child.get()) ? STATIC_NODE : child->name[0] == ':' ? PARAMETER_NODE : WILDCARD_NODE)});
+        }
+        for (uint32_t i = 0; i < n; ) {
+            uint32_t j = i;
+            while (j < n && isStatic(node->children[j].get()) && node->children[j]->isHighPriority == node->children[i]->isHighPriority) {
+                j++;
+            }
+            if (j - i >= STATIC_RUN_INDEX_THRESHOLD) {
+                uint32_t size = 4;
+                while (size < (j - i) * 2) {
+                    size *= 2;
+                }
+                typename Node::StaticRun run = {i, j, size - 1, {}};
+                run.slots.resize(size);
+                for (uint32_t k = i; k < j; k++) {
+                    uint32_t hash = hashSegment(node->children[k]->name);
+                    uint32_t slot = hash & run.mask;
+                    while (run.slots[slot].node) {
+                        slot = (slot + 1) & run.mask;
+                    }
+                    run.slots[slot] = {node->children[k].get(), hash, (uint32_t) node->children[k]->name.length()};
+                }
+                node->staticRuns.push_back(std::move(run));
+            }
+            i = j > i ? j : i + 1;
+        }
+        node->isIndexed = !node->staticRuns.empty();
+    }
+
     /* The method node of the early handlers, null when there are none */
     Node *earlyNode = nullptr;
+
+    /* The nodes whose children changed since their keys were made. They are indexed by the next route(), not
+     * as routes are added: that made registering n siblings quadratic in hashing and copying */
+    std::vector<Node *> staleNodes;
+
+    void markStale(Node *node) {
+        /* The root is not walked by keys */
+        if (node != &root && !node->isStale) {
+            node->isStale = true;
+            staleNodes.push_back(node);
+        }
+    }
 
     /* Sort wildcards after alphanum */
     int lexicalOrder(std::string &name) {
@@ -83,6 +206,14 @@ private:
         return 2;
     }
 
+    /* Kept out of route(): inlined there, its loop costs every request registers to save */
+    UWS_ROUTER_NOINLINE void indexStaleNodes() {
+        for (Node *node : staleNodes) {
+            indexChildren(node);
+        }
+        staleNodes.clear();
+    }
+
     /* Advance from parent to child, adding child if necessary */
     Node *getNode(Node *parent, std::string child, bool isHighPriority, bool wildcardsFirst = false) {
         for (std::unique_ptr<Node> &node : parent->children) {
@@ -94,7 +225,7 @@ private:
         /* Insert sorted, but keep order if parent is root (we sort methods by priority elsewhere) */
         std::unique_ptr<Node> newNode(new Node(child));
         newNode->isHighPriority = isHighPriority;
-        return parent->children.emplace(std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [parent, wildcardsFirst, this](auto &a, auto &b) {
+        Node *added = parent->children.emplace(std::upper_bound(parent->children.begin(), parent->children.end(), newNode, [parent, wildcardsFirst, this](auto &a, auto &b) {
 
             if (a->isHighPriority != b->isHighPriority) {
                 return a->isHighPriority;
@@ -107,6 +238,8 @@ private:
 
             return b->name.length() && (parent != &root) && (lexicalOrder(b->name) < lexicalOrder(a->name));
         }), std::move(newNode))->get();
+        markStale(parent);
+        return added;
     }
 
     /* Basically a pre-allocated stack */
@@ -141,6 +274,61 @@ private:
         urlSegmentTop = -1;
     }
 
+    /* Whether length bytes are equal. Names and methods are short: a few inline loads beat a call to memcmp */
+    static inline bool equalBytes(const char *a, const char *b, size_t length) {
+        if (length >= 8) {
+            uint64_t x, y;
+            for (size_t i = 8; i < length; i += 8) {
+                memcpy(&x, a + i - 8, 8);
+                memcpy(&y, b + i - 8, 8);
+                if (x != y) {
+                    return false;
+                }
+            }
+            /* The last 8 bytes, overlapping what was compared */
+            memcpy(&x, a + length - 8, 8);
+            memcpy(&y, b + length - 8, 8);
+            return x == y;
+        }
+        if (length >= 4) {
+            uint32_t x, y, z, w;
+            memcpy(&x, a, 4);
+            memcpy(&y, b, 4);
+            memcpy(&z, a + length - 4, 4);
+            memcpy(&w, b + length - 4, 4);
+            return !((x ^ y) | (z ^ w));
+        }
+        if (length) {
+            /* 1 to 3 bytes: first, middle and last */
+            return !((a[0] ^ b[0]) | (a[length >> 1] ^ b[length >> 1]) | (a[length - 1] ^ b[length - 1]));
+        }
+        return true;
+    }
+
+    /* Offset of the first slash, or length when there is none. Segments are short: 8 bytes per step
+     * inline beat a call to memchr */
+    static inline size_t findSlash(const char *data, size_t length) {
+        size_t i = 0;
+#if defined(__GNUC__) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        for (; i + 8 <= length; i += 8) {
+            uint64_t v;
+            memcpy(&v, data + i, 8);
+            /* Zero bytes where there was a slash; the lowest bit set below is in the first of them */
+            v ^= 0x2f2f2f2f2f2f2f2full;
+            v = (v - 0x0101010101010101ull) & ~v & 0x8080808080808080ull;
+            if (v) {
+                return i + ((size_t) __builtin_ctzll(v) >> 3);
+            }
+        }
+#endif
+        for (; i < length; i++) {
+            if (data[i] == '/') {
+                break;
+            }
+        }
+        return i;
+    }
+
     /* Lazily parse or read from cache */
     inline std::pair<std::string_view, bool> getUrlSegment(int urlSegment) {
         if (urlSegment > urlSegmentTop) {
@@ -152,27 +340,59 @@ private:
             /* We always stand on a slash here, so step over it */
             currentUrl.remove_prefix(1);
 
-            auto segmentLength = currentUrl.find('/');
-            if (segmentLength == std::string::npos) {
-                segmentLength = currentUrl.length();
+            /* The segment ends at the next slash or with the URL */
+            size_t segmentLength = findSlash(currentUrl.data(), currentUrl.length());
 
-                /* Push to url segment vector */
-                urlSegmentVector[urlSegment] = currentUrl.substr(0, segmentLength);
-                urlSegmentTop++;
+            /* Push to url segment vector */
+            urlSegmentVector[urlSegment] = currentUrl.substr(0, segmentLength);
+            urlSegmentTop++;
 
-                /* Update currentUrl */
-                currentUrl = currentUrl.substr(segmentLength);
-            } else {
-                /* Push to url segment vector */
-                urlSegmentVector[urlSegment] = currentUrl.substr(0, segmentLength);
-                urlSegmentTop++;
-
-                /* Update currentUrl */
-                currentUrl = currentUrl.substr(segmentLength);
-            }
+            /* Update currentUrl */
+            currentUrl = currentUrl.substr(segmentLength);
         }
         /* In any case we return it */
         return {urlSegmentVector[urlSegment], false};
+    }
+
+    /* The same walk as executeHandlers below, for a parent with indexed runs of static children */
+    bool executeIndexedHandlers(Node *parent, int urlSegment, std::string_view segment, USERDATA &userData) {
+        const typename Node::StaticRun *run = parent->staticRuns.data(), *runEnd = run + parent->staticRuns.size();
+        const typename Node::ChildKey *keys = parent->keys.data();
+        for (size_t i = 0, n = parent->keys.size(); i < n; i++) {
+            const typename Node::ChildKey &p = keys[i];
+            if (run != runEnd && run->begin == i) {
+                /* At most one child of the run matches: the names of a run are unique */
+                uint32_t hash = hashSegment(segment);
+                const typename Node::StaticRun::Slot *slots = run->slots.data();
+                for (uint32_t slot = hash & run->mask; slots[slot].node; slot = (slot + 1) & run->mask) {
+                    if (slots[slot].hash == hash && slots[slot].length == segment.length() && equalBytes(slots[slot].node->name.data(), segment.data(), segment.length())) {
+                        if (executeHandlers(slots[slot].node, urlSegment + 1, userData)) {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                i = run->end - 1;
+                run++;
+            } else if (p.kind == WILDCARD_NODE) {
+                for (uint32_t handler : p.node->handlers) {
+                    if (handlers[handler & HANDLER_MASK](this)) {
+                        return true;
+                    }
+                }
+            } else if (p.kind == PARAMETER_NODE && segment.length()) {
+                routeParameters.push(segment);
+                if (executeHandlers(p.node, urlSegment + 1, userData)) {
+                    return true;
+                }
+                routeParameters.pop();
+            } else if (p.length == segment.length() && equalBytes(p.node->name.data(), segment.data(), segment.length())) {
+                if (executeHandlers(p.node, urlSegment + 1, userData)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /* Executes as many handlers it can */
@@ -192,24 +412,29 @@ private:
             return false;
         }
 
-        for (auto &p : parent->children) {
-            if (p->name.length() && p->name[0] == '*') {
+        /* Long runs of static children are looked up, not scanned */
+        if (parent->isIndexed) [[unlikely]] {
+            return executeIndexedHandlers(parent, urlSegment, segment, userData);
+        }
+
+        for (const typename Node::ChildKey &p : parent->keys) {
+            if (p.kind == WILDCARD_NODE) {
                 /* Wildcard match (can be seen as a shortcut) */
-                for (uint32_t handler : p->handlers) {
+                for (uint32_t handler : p.node->handlers) {
                     if (handlers[handler & HANDLER_MASK](this)) {
                         return true;
                     }
                 }
-            } else if (p->name.length() && p->name[0] == ':' && segment.length()) {
+            } else if (p.kind == PARAMETER_NODE && segment.length()) {
                 /* Parameter match */
                 routeParameters.push(segment);
-                if (executeHandlers(p.get(), urlSegment + 1, userData)) {
+                if (executeHandlers(p.node, urlSegment + 1, userData)) {
                     return true;
                 }
                 routeParameters.pop();
-            } else if (p->name == segment) {
-                /* Static match */
-                if (executeHandlers(p.get(), urlSegment + 1, userData)) {
+            } else if (p.length == segment.length() && equalBytes(p.node->name.data(), segment.data(), segment.length())) {
+                /* Static match (a parameter node is no match for an empty segment: its name is not empty) */
+                if (executeHandlers(p.node, urlSegment + 1, userData)) {
                     return true;
                 }
             }
@@ -270,6 +495,11 @@ public:
         setUrl(url);
         routeParameters.reset();
 
+        /* Routes were added or removed since the last request */
+        if (!staleNodes.empty()) [[unlikely]] {
+            indexStaleNodes();
+        }
+
         /* Early handlers come before the method, whatever the method */
         if (earlyNode) [[unlikely]] {
             if (executeHandlers(earlyNode, 0, userData)) {
@@ -279,7 +509,7 @@ public:
 
         /* Begin by finding the method node */
         for (auto &p : root.children) {
-            if (p->name == method) {
+            if (p->name.length() == method.length() && equalBytes(p->name.data(), method.data(), method.length())) {
                 /* Then route the url (the early tree is not a method, it was done above) */
                 if (p.get() != earlyNode && executeHandlers(p.get(), 0, userData)) {
                     return true;
@@ -371,9 +601,13 @@ public:
                 if (node == earlyNode) {
                     earlyNode = nullptr;
                 }
+                if (node->isStale) {
+                    staleNodes.erase(std::find(staleNodes.begin(), staleNodes.end(), node));
+                }
                 parent->children.erase(std::find_if(parent->children.begin(), parent->children.end(), [node](const std::unique_ptr<Node> &a) {
                     return a.get() == node;
                 }));
+                markStale(parent);
                 /* Returning true means we removed node from parent */
                 return true;
             }
@@ -406,5 +640,7 @@ public:
 };
 
 }
+
+#undef UWS_ROUTER_NOINLINE
 
 #endif // UWS_HTTPROUTER_HPP
