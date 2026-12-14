@@ -89,6 +89,10 @@ private:
     bool ancientHttp;
     unsigned int querySeparator;
     bool didYield;
+    /* Where the body would begin and where what was received ends: getBody tells from these
+     * whether all of the body is here */
+    const char *bodyStart;
+    const char *receivedEnd;
     HeaderLookupFilter bf;
     std::pair<int, std::string_view *> currentParameters;
     std::map<std::string, unsigned short, std::less<>> *currentParameterOffsets = nullptr;
@@ -181,6 +185,32 @@ public:
         }
 
         return std::string_view(headers->key.data(), headers->key.length());
+    }
+
+    /* The whole body when it came in with the head (empty for a request without a body), nullopt for
+     * a chunked body and for one of which some is still to come. Valid while the handler runs */
+    std::optional<std::string_view> getBody() {
+        if (getHeader("transfer-encoding").data()) {
+            return std::nullopt;
+        }
+        uint64_t length = 0;
+        std::string_view contentLength = getHeader("content-length");
+        if (contentLength.data()) {
+            /* One that the parser refuses once the handler returned has no body */
+            if (!contentLength.length() || contentLength.length() > 18 || !areIdentical("content-length", contentLength)) {
+                return std::nullopt;
+            }
+            for (char c : contentLength) {
+                if (c < '0' || c > '9') {
+                    return std::nullopt;
+                }
+                length = length * 10 + (uint64_t) (c - '0');
+            }
+        }
+        if ((uint64_t) (receivedEnd - bodyStart) < length) {
+            return std::nullopt;
+        }
+        return std::string_view(bodyStart, (size_t) length);
     }
 
     /* Returns the raw querystring as a whole, still encoded */
@@ -656,11 +686,13 @@ private:
          * This is to always catch scan for \r but not for \r\n. */
         data[length] = '\r';
         data[length + 1] = 'a'; /* Anything that is not \n, to trigger "invalid request" */
+        req->receivedEnd = data + length;
 
         for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
             data += consumed;
             length -= consumed;
             consumedTotal += consumed;
+            req->bodyStart = data;
 
             /* Even if we could parse it, check for length here as well */
             if (consumed > MAX_FALLBACK_SIZE) {
