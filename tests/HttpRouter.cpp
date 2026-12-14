@@ -454,7 +454,7 @@ void testEarly() {
     r.add({"*"}, "/*", [&result](auto *h) {
         result += "A";
         return true;
-    });
+    }, r.LOW_PRIORITY);
 
     /* Without any, routing is as before */
     r.route("GET", "/get/user");
