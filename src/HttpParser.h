@@ -36,6 +36,26 @@
 #include "QueryParser.h"
 #include "HttpErrors.h"
 
+/* 16 bytes at a time where SSE2 is a given (UWS_NO_SIMD turns it off); everything else, and the last bytes
+ * in front of the fence, keep the portable word-at-a-time scanning. Like the word scans, no load or store
+ * reaches further than 7 bytes behind the fence, the 8 bytes of post padding they always needed. */
+#if defined(__SSE2__) && !defined(UWS_NO_SIMD)
+#include <emmintrin.h>
+#define UWS_HTTP_USE_SSE2
+/* With AVX2 (the x64 release build) one round of 32 bytes covers most field values, so that the
+ * number of rounds of that scan stops being a guess for the branch predictor */
+#ifdef __AVX2__
+#include <immintrin.h>
+#define UWS_HTTP_USE_AVX2
+#endif
+#endif
+
+/* On little endian, the lowest flagged byte of the word scanners below is the first such byte in memory
+ * (their false positives only ever sit above a true one), so it can be found with a count of trailing zeros */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define UWS_HTTP_SWAR_CTZ
+#endif
+
 namespace uWS {
 
 /* We require at least this much post padding */
@@ -60,15 +80,22 @@ struct HttpRequest {
 private:
     struct Header {
         std::string_view key, value;
-    } headers[UWS_HTTP_MAX_HEADERS_COUNT];
+    };
+    /* In a union so that constructing a request does not zero the whole table:
+     * the parser writes every entry up to the terminating empty key before any read */
+    union {
+        Header headers[UWS_HTTP_MAX_HEADERS_COUNT];
+    };
     bool ancientHttp;
     unsigned int querySeparator;
     bool didYield;
-    BloomFilter bf;
+    HeaderLookupFilter bf;
     std::pair<int, std::string_view *> currentParameters;
     std::map<std::string, unsigned short, std::less<>> *currentParameterOffsets = nullptr;
 
 public:
+    HttpRequest() {}
+
     bool isAncient() {
         return ancientHttp;
     }
@@ -114,7 +141,7 @@ public:
 
     bool areIdentical(std::string_view lowerCasedHeader, std::string_view expectedValue) {
         for (Header *h = headers; (++h)->key.length(); ) {
-            if (h->key.length() == lowerCasedHeader.length() && !strncmp(h->key.data(), lowerCasedHeader.data(), lowerCasedHeader.length())) {
+            if (h->key.length() == lowerCasedHeader.length() && !memcmp(h->key.data(), lowerCasedHeader.data(), lowerCasedHeader.length())) {
                 if (expectedValue != h->value) {
                     return false;
                 }
@@ -126,7 +153,7 @@ public:
     std::string_view getHeader(std::string_view lowerCasedHeader) {
         if (bf.mightHave(lowerCasedHeader)) {
             for (Header *h = headers; (++h)->key.length(); ) {
-                if (h->key.length() == lowerCasedHeader.length() && !strncmp(h->key.data(), lowerCasedHeader.data(), lowerCasedHeader.length())) {
+                if (h->key.length() == lowerCasedHeader.length() && !memcmp(h->key.data(), lowerCasedHeader.data(), lowerCasedHeader.length())) {
                     return h->value;
                 }
             }
@@ -184,6 +211,15 @@ public:
 
     std::string_view getParameter(std::string_view name) {
         if (!currentParameterOffsets) {
+            return {nullptr, 0};
+        }
+        /* Routes have few parameters: a linear scan (length compared first) beats the tree search */
+        if (currentParameterOffsets->size() <= 8) {
+            for (auto &offset : *currentParameterOffsets) {
+                if (offset.first == name) {
+                    return getParameter(offset.second);
+                }
+            }
             return {nullptr, 0};
         }
         auto it = currentParameterOffsets->find(name);
@@ -272,7 +308,34 @@ private:
         return false;
     }
     
-    static inline void *consumeFieldName(char *p) {
+    static inline void *consumeFieldName(char *p, char *end) {
+#ifdef UWS_HTTP_USE_SSE2
+        /* Letters and hyphens make up almost every field name: find the first other byte */
+        while (end - p >= 8) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *) p);
+            __m128i folded = _mm_sub_epi8(_mm_or_si128(chunk, _mm_set1_epi8(32)), _mm_set1_epi8('a'));
+            __m128i alpha = _mm_cmpeq_epi8(_mm_min_epu8(folded, _mm_set1_epi8(25)), folded);
+            unsigned int other = ~(unsigned int) _mm_movemask_epi8(_mm_or_si128(alpha, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('-')))) & 0xffff;
+            /* Upper case is a letter without bit 5 */
+            unsigned int upper = (unsigned int) _mm_movemask_epi8(_mm_andnot_si128(_mm_slli_epi16(chunk, 2), alpha));
+            unsigned int length = other ? (unsigned int) __builtin_ctz(other) : 16;
+            if (upper & ((1u << length) - 1)) {
+                /* Set bit 5 of the letters of the name and write the chunk back as a whole: one store
+                 * however many letters, instead of a loop over them. The bytes behind the name are
+                 * rewritten as they are. */
+                static const signed char nameBytes[32] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+                __m128i lower = _mm_and_si128(_mm_and_si128(alpha, _mm_set1_epi8(32)), _mm_loadu_si128((const __m128i *) (nameBytes + 16 - length)));
+                _mm_storeu_si128((__m128i *) p, _mm_or_si128(chunk, lower));
+            }
+            p += length;
+            if (other) [[likely]] {
+                if (*p == ':') [[likely]] {
+                    return (void *)p;
+                }
+                break;
+            }
+        }
+#endif
         /* Best case fast path (particularly useful with clang) */
         while (true) {
             while ((*p >= 65) & (*p <= 90)) [[likely]] {
@@ -300,6 +363,33 @@ private:
         return (void *)p;
     }
 
+    /* Position of the first byte less than 33 (catches post padded CR) or more than 126 (not ASCII) */
+    static inline char *findTargetEnd(char *data, char *end) {
+#ifdef UWS_HTTP_USE_SSE2
+        for (; end - data >= 8; data += 16) {
+            __m128i chunk = _mm_sub_epi8(_mm_loadu_si128((const __m128i *) data), _mm_set1_epi8(33));
+            unsigned int stop = ~(unsigned int) _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(126 - 33)), chunk)) & 0xffff;
+            if (stop) {
+                return data + __builtin_ctz(stop);
+            }
+        }
+#endif
+        for (; true; data += 8) {
+            uint64_t word;
+            memcpy(&word, data, sizeof(uint64_t));
+#ifdef UWS_HTTP_SWAR_CTZ
+            if (uint64_t m = hasLess(word, 33) | hasMore(word, 126)) {
+                return data + (__builtin_ctzll(m) >> 3);
+            }
+#else
+            if (hasLess(word, 33) | hasMore(word, 126)) {
+                while (*(unsigned char *)data > 32 && *(unsigned char *)data < 127) data++;
+                return data;
+            }
+#endif
+        }
+    }
+
     /* Puts method as key, target as value and returns non-null (or nullptr on error). */
     static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header) {
         /* Scan until single SP, assume next is / (origin request), or * for OPTIONS (asterisk form) */
@@ -314,32 +404,26 @@ private:
             data++;
             /* Scan for less than 33 (catches post padded CR and fails) or more than 126 (not ASCII, fails) */
             start = data;
-            for (; true; data += 8) {
-                uint64_t word;
-                memcpy(&word, data, sizeof(uint64_t));
-                if (hasLess(word, 33) | hasMore(word, 126)) {
-                    while (*(unsigned char *)data > 32 && *(unsigned char *)data < 127) data++;
-                    /* Now we stand on space */
-                    header.value = {start, (size_t) (data - start)};
-                    /* Check that the following is http 1.1 */
-                    if (data + 11 >= end) {
-                        /* Whatever we have must be part of the version string */
-                        if (memcmp(" HTTP/1.1\r\n", data, std::min<unsigned int>(11, (unsigned int) (end - data))) == 0) {
-                            return nullptr;
-                        }
-                        return (char *) 0x1;
-                    }
-                    if (memcmp(" HTTP/1.1\r\n", data, 11) == 0) {
-                        return data + 11;
-                    }
-                    /* If we stand at the post padded CR, we have fragmented input so try again later */
-                    if (data[0] == '\r') {
-                        return nullptr;
-                    }
-                    /* This is an error */
-                    return (char *) 0x1;
+            data = findTargetEnd(data, end);
+            /* Now we stand on space */
+            header.value = {start, (size_t) (data - start)};
+            /* Check that the following is http 1.1 */
+            if (data + 11 >= end) {
+                /* Whatever we have must be part of the version string */
+                if (memcmp(" HTTP/1.1\r\n", data, std::min<unsigned int>(11, (unsigned int) (end - data))) == 0) {
+                    return nullptr;
                 }
+                return (char *) 0x1;
             }
+            if (memcmp(" HTTP/1.1\r\n", data, 11) == 0) {
+                return data + 11;
+            }
+            /* If we stand at the post padded CR, we have fragmented input so try again later */
+            if (data[0] == '\r') {
+                return nullptr;
+            }
+            /* This is an error */
+            return (char *) 0x1;
         }
         /* If we stand at the post padded CR, we have fragmented input so try again later */
         if (data[0] == '\r') {
@@ -352,14 +436,39 @@ private:
      * Field values are usually constrained to the range of US-ASCII characters [...]
      * Field values containing CR, LF, or NUL characters are invalid and dangerous [...]
      * Field values containing other CTL characters are also invalid. */
-    static inline void *tryConsumeFieldValue(char *p) {
+    static inline void *tryConsumeFieldValue(char *p, char *end) {
+#ifdef UWS_HTTP_USE_AVX2
+        /* 32 bytes per round */
+        for (; end - p >= 24; p += 32) {
+            __m256i chunk = _mm256_loadu_si256((const __m256i *) p);
+            unsigned int stop = (unsigned int) _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(chunk, _mm256_set1_epi8(31)), chunk));
+            if (stop) {
+                return (void *)(p + __builtin_ctz(stop));
+            }
+        }
+#endif
+#ifdef UWS_HTTP_USE_SSE2
+        for (; end - p >= 8; p += 16) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *) p);
+            unsigned int stop = (unsigned int) _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(31)), chunk));
+            if (stop) {
+                return (void *)(p + __builtin_ctz(stop));
+            }
+        }
+#endif
         for (; true; p += 8) {
             uint64_t word;
             memcpy(&word, p, sizeof(uint64_t));
+#ifdef UWS_HTTP_SWAR_CTZ
+            if (uint64_t m = hasLess(word, 32)) {
+                return (void *) (p + (__builtin_ctzll(m) >> 3));
+            }
+#else
             if (hasLess(word, 32)) {
                 while (*(unsigned char *)p > 31) p++;
                 return (void *)p;
             }
+#endif
         }
     }
 
@@ -405,7 +514,13 @@ private:
         for (unsigned int i = 1; i < UWS_HTTP_MAX_HEADERS_COUNT - 1; i++) {
             /* Lower case and consume the field name */
             preliminaryKey = postPaddedBuffer;
-            postPaddedBuffer = (char *) consumeFieldName(postPaddedBuffer);
+#ifdef UWS_HTTP_USE_SSE2
+            /* No field name byte and no colon is a control character, so the end of the value is the same
+             * when searched from the start of the line: the CPU runs this in parallel with the name scan
+             * instead of waiting for the length of the name. Only used once the name is known to be valid. */
+            char *valueEnd = (char *) tryConsumeFieldValue(postPaddedBuffer, end);
+#endif
+            postPaddedBuffer = (char *) consumeFieldName(postPaddedBuffer, end);
             headers->key = std::string_view(preliminaryKey, (size_t) (postPaddedBuffer - preliminaryKey));
 
             /* We should not accept whitespace between key and colon, so colon must foloow immediately */
@@ -424,7 +539,12 @@ private:
             preliminaryValue = postPaddedBuffer;
             /* The goal of this call is to find next "\r\n", or any invalid field value chars, fast */
             while (true) {
-                postPaddedBuffer = (char *) tryConsumeFieldValue(postPaddedBuffer);
+#ifdef UWS_HTTP_USE_SSE2
+                postPaddedBuffer = valueEnd ? valueEnd : (char *) tryConsumeFieldValue(postPaddedBuffer, end);
+                valueEnd = nullptr;
+#else
+                postPaddedBuffer = (char *) tryConsumeFieldValue(postPaddedBuffer, end);
+#endif
                 /* If this is not CR then we caught some stinky invalid char on the way */
                 if (postPaddedBuffer[0] != '\r') {
                     /* If TAB then keep searching */
@@ -481,14 +601,44 @@ private:
         return 0;
     }
 
-    bool isInvalidHost(std::string_view host) {
-        for (char c : host) {
-            unsigned char uc = static_cast<unsigned char>(c);
-            if (uc < 33 || c == ',' || c == '@' || c == '/' || c == '?' || c == '#') {
-                return true; // Invalid character found
+    /* Bytes not allowed in the host header value: below 33 and , @ / ? # */
+    struct InvalidHostTable {
+        unsigned char invalid[256];
+        constexpr InvalidHostTable() : invalid() {
+            for (int c = 0; c < 256; c++) {
+                invalid[c] = c < 33 || c == ',' || c == '@' || c == '/' || c == '?' || c == '#';
             }
         }
-        return false;
+    };
+
+    bool isInvalidHost(std::string_view host, char *end) {
+#ifdef UWS_HTTP_USE_SSE2
+        /* The value lies in the post padded buffer in front of end, so a chunk may read past the value */
+        while (host.length() && end - host.data() >= 8) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *) host.data());
+            __m128i invalid = _mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(32)), chunk);
+            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(',')));
+            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('@')));
+            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('/')));
+            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('?')));
+            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('#')));
+            unsigned int mask = (unsigned int) _mm_movemask_epi8(invalid);
+            if (host.length() <= 16) {
+                return mask & ((1u << host.length()) - 1);
+            }
+            if (mask) {
+                return true;
+            }
+            host.remove_prefix(16);
+        }
+#endif
+        static constexpr InvalidHostTable table;
+        /* Branch free: hosts are short and nearly always valid */
+        unsigned char invalid = 0;
+        for (char c : host) {
+            invalid |= table.invalid[(unsigned char) c];
+        }
+        return invalid;
     }
     
     /* This is the only caller of getHeaders and is thus the deepest part of the parser.
@@ -520,25 +670,50 @@ private:
             /* Store HTTP version (ancient 1.0 or 1.1) */
             req->ancientHttp = false;
 
-            /* Add all headers to bloom filter */
-            req->bf.reset();
+            /* Fill the filter of getHeader, and pick up the three headers the parser itself needs on
+             * the way (the first of each name, which is what getHeader would return) */
+            HeaderLookupFilter lookupFilter;
+            /* The bloom filter only decides whether a Host header counts as repeated, so it only ever
+             * needs the names in front of the first one */
+            BloomFilter bf;
+            std::string_view hostString(nullptr, 0), transferEncodingString(nullptr, 0), contentLengthString(nullptr, 0);
             for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
-                if (req->bf.mightHave(h->key)) [[unlikely]] {
-                    /* Host header is not allowed twice */
-                    if (h->key == "host" && req->getHeader("host").data()) {
-                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                lookupFilter.add(h->key);
+                switch (h->key.length()) {
+                case 4:
+                    if (!memcmp(h->key.data(), "host", 4)) {
+                        /* Host header is not allowed twice. Any hit of the bloom filter counts as before (also
+                         * a false positive from the names in front); a second Host always hits on the first */
+                        if (hostString.data() || bf.mightHave(h->key)) [[unlikely]] {
+                            return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                        }
+                        hostString = h->value;
                     }
+                    break;
+                case 14:
+                    if (!contentLengthString.data() && !memcmp(h->key.data(), "content-length", 14)) {
+                        contentLengthString = h->value;
+                    }
+                    break;
+                case 17:
+                    if (!transferEncodingString.data() && !memcmp(h->key.data(), "transfer-encoding", 17)) {
+                        transferEncodingString = h->value;
+                    }
+                    break;
                 }
-                req->bf.add(h->key);
+                if (!hostString.data()) {
+                    bf.add(h->key);
+                }
             }
-            
+            req->bf = lookupFilter;
+
             /* Break if no host header or empty string */
-            if (!req->getHeader("host").length()) {
+            if (!hostString.length()) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
             /* Break if invalid host */
-            if (isInvalidHost(req->getHeader("host"))) {
+            if (isInvalidHost(hostString, data + length)) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
@@ -547,8 +722,6 @@ private:
             * the Transfer-Encoding overrides the Content-Length. Such a message might indicate an attempt
             * to perform request smuggling (Section 11.2) or response splitting (Section 11.1) and
             * ought to be handled as an error. */
-            std::string_view transferEncodingString = req->getHeader("transfer-encoding");
-            std::string_view contentLengthString = req->getHeader("content-length");
             if (transferEncodingString.data() != nullptr && contentLengthString.data() != nullptr) {
                 /* Returning fullptr is the same as calling the errorHandler */
                 /* We could be smart and set an error in the context along with this, to indicate what 
@@ -664,8 +837,6 @@ private:
 public:
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
-        /* This resets BloomFilter by construction, but later we also reset it again.
-         * Optimize this to skip resetting twice (req could be made global) */
         HttpRequest req;
 
         if (remainingStreamingBytes) {

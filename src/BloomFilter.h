@@ -78,6 +78,49 @@ public:
     }
 };
 
+/* The filter of HttpRequest::getHeader. Three words, one bit in each per key, picked by sums of the
+ * key length and its first, middle and last byte: no multiplication, three byte loads, and the
+ * words stay in registers while the headers of a request are added (the BloomFilter above costs
+ * four bit-indexed updates in memory per key). Tells header names apart about as well. */
+struct HeaderLookupFilter {
+private:
+    uint64_t words[3] = {0, 0, 0};
+
+    struct Bits {
+        uint64_t bits[3];
+    };
+
+    /* The key must not be empty */
+    static Bits getBits(std::string_view key) {
+        unsigned int length = (unsigned int) key.length();
+        unsigned int first = reinterpret_cast<const unsigned char&>(key[0]);
+        unsigned int middle = reinterpret_cast<const unsigned char&>(key[key.length() >> 1]);
+        unsigned int last = reinterpret_cast<const unsigned char&>(key[key.length() - 1]);
+        return {{
+            1ull << ((length + first) & 63),
+            1ull << ((last + 2 * middle) & 63),
+            1ull << ((first + 2 * last + length) & 63)
+        }};
+    }
+
+public:
+    bool mightHave(std::string_view key) const {
+        if (!key.length()) {
+            return false;
+        }
+
+        Bits b = getBits(key);
+        return (words[0] & b.bits[0]) && (words[1] & b.bits[1]) && (words[2] & b.bits[2]);
+    }
+
+    void add(std::string_view key) {
+        Bits b = getBits(key);
+        words[0] |= b.bits[0];
+        words[1] |= b.bits[1];
+        words[2] |= b.bits[2];
+    }
+};
+
 }
 
 #endif // UWS_BLOOMFILTER_H
