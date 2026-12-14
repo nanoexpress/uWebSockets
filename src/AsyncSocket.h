@@ -189,6 +189,22 @@ protected:
         }
     }
 
+    /* Reserves length bytes of the cork buffer, if writing that many bytes would do nothing but
+     * copy them there (corked, not closed, no backpressure, fits). Otherwise returns nullptr and
+     * the caller falls back to write. Lets callers assemble many small pieces with one check. */
+    char *tryCorkReserve(size_t length) {
+        LoopData *loopData = getLoopData();
+        if (loopData->corkedSocket != this || us_socket_is_closed(SSL, (us_socket_t *) this)
+            || getAsyncSocketData()->buffer.length()
+            || LoopData::CORK_BUFFER_SIZE - loopData->corkOffset < length) {
+            return nullptr;
+        }
+
+        char *dst = loopData->corkBuffer + loopData->corkOffset;
+        loopData->corkOffset += (unsigned int) length;
+        return dst;
+    }
+
     /* Returns the user space backpressure. */
     unsigned int getBufferedAmount() {
         /* We return the actual amount of bytes in backbuffer, including pendingRemoval */
