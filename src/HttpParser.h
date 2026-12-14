@@ -565,13 +565,13 @@ private:
                 headers->value = std::string_view(preliminaryValue, (size_t) (postPaddedBuffer - preliminaryValue));
                 postPaddedBuffer += 2;
 
-                /* Trim trailing whitespace (SP, HTAB) */
-                while (headers->value.length() && headers->value.back() < 33) {
+                /* Trim trailing whitespace (SP, HTAB). Unsigned: a byte from 0x80 up is part of the value, where char is signed too */
+                while (headers->value.length() && (unsigned char) headers->value.back() < 33) {
                     headers->value.remove_suffix(1);
                 }
 
                 /* Trim initial whitespace (SP, HTAB) */
-                while (headers->value.length() && headers->value.front() < 33) {
+                while (headers->value.length() && (unsigned char) headers->value.front() < 33) {
                     headers->value.remove_prefix(1);
                 }
                 
