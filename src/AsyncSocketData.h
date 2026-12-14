@@ -37,7 +37,9 @@ struct BackPressure {
         pendingRemoval += length;
         /* Always erase a minimum of 1/32th the current backpressure */
         if (pendingRemoval > (buffer.length() >> 5)) {
-            std::string(buffer.begin() + pendingRemoval, buffer.end()).swap(buffer);
+            /* Move the rest down in place: a new string would cost an allocation, a free and,
+             * for large buffers, fresh page faults on every drain */
+            buffer.erase(0, pendingRemoval);
             pendingRemoval = 0;
         }
     }

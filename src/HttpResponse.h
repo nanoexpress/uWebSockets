@@ -64,15 +64,6 @@ private:
         Super::write(buf, length);
     }
 
-    /* Write an unsigned 64-bit integer */
-    void writeUnsigned64(uint64_t value) {
-        char buf[20];
-        int length = utils::u64toa(value, buf);
-
-        /* For now we do this copy */
-        Super::write(buf, length);
-    }
-
     /* Switch to chunked encoding and terminate headers if we have not already.
      * The header/body separator is written here, once. Chunks themselves always
      * include their own trailing CRLF (RFC 9112). */
@@ -93,6 +84,17 @@ private:
      * Super::write reports failed=true for backpressure even when all bytes
      * were queued, so the trailer must still be written. */
     bool writeChunk(std::string_view data) {
+        /* Common case: the whole chunk goes into the cork buffer in one piece */
+        char buf[16];
+        size_t hexLength = (size_t) utils::u32toaHex((unsigned int) data.length(), buf);
+        if (char *dst = Super::tryCorkReserve(hexLength + 2 + data.length() + 2)) {
+            memcpy(dst, buf, hexLength);
+            memcpy(dst + hexLength, "\r\n", 2);
+            memcpy(dst + hexLength + 2, data.data(), data.length());
+            memcpy(dst + hexLength + 2 + data.length(), "\r\n", 2);
+            return true;
+        }
+
         writeUnsignedHex((unsigned int) data.length());
         Super::write("\r\n", 2);
         Super::write(data.data(), (int) data.length());
@@ -175,6 +177,8 @@ private:
             Super::timeout(HTTP_TIMEOUT_S);
             return true;
         } else {
+            size_t written = 0;
+
             /* Write content-length on first call */
             if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED)) {
                 /* Write mark, this propagates to WebSockets too */
@@ -183,9 +187,30 @@ private:
                 /* WebSocket upgrades does not allow content-length */
                 if (allowContentLength) {
                     /* Even zero is a valid content-length */
-                    Super::write("Content-Length: ", 16);
-                    writeUnsigned64(totalSize);
-                    Super::write("\r\n\r\n", 4);
+                    char buf[20];
+                    size_t length = (size_t) utils::u64toa(totalSize, buf);
+
+                    /* Common case: the rest of the head and the whole body go into the cork buffer
+                     * in one piece. Second best is the rest of the head in one piece. */
+                    char *dst = Super::tryCorkReserve(16 + length + 4 + data.length());
+                    if (dst) {
+                        if (data.length()) {
+                            memcpy(dst + 16 + length + 4, data.data(), data.length());
+                        }
+                        written = data.length();
+                    } else {
+                        dst = Super::tryCorkReserve(16 + length + 4);
+                    }
+
+                    if (dst) {
+                        memcpy(dst, "Content-Length: ", 16);
+                        memcpy(dst + 16, buf, length);
+                        memcpy(dst + 16 + length, "\r\n\r\n", 4);
+                    } else {
+                        Super::write("Content-Length: ", 16);
+                        Super::write(buf, (int) length);
+                        Super::write("\r\n\r\n", 4);
+                    }
                 } else {
                     Super::write("\r\n", 2);
                 }
@@ -198,7 +223,6 @@ private:
              * if it failed to drain any prior failed header writes */
 
             /* Write as much as possible without causing backpressure */
-            size_t written = 0;
             bool failed = false;
             while (written < data.length() && !failed) {
                 /* uSockets only deals with int sizes, so pass chunks of max signed int size */
@@ -421,6 +445,17 @@ public:
         /* Update status */
         httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
 
+        /* Common case: the whole line goes into the cork buffer in one piece */
+        if (char *dst = Super::tryCorkReserve(9 + status.length() + 2)) {
+            memcpy(dst, "HTTP/1.1 ", 9);
+            /* An empty view may have no data, and memcpy must not be given a null pointer */
+            if (status.length()) {
+                memcpy(dst + 9, status.data(), status.length());
+            }
+            memcpy(dst + 9 + status.length(), "\r\n", 2);
+            return this;
+        }
+
         Super::write("HTTP/1.1 ", 9);
         Super::write(status.data(), (int) status.length());
         Super::write("\r\n", 2);
@@ -431,6 +466,20 @@ public:
     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
         writeStatus(HTTP_200_OK);
 
+        /* Common case: the whole line goes into the cork buffer in one piece */
+        if (char *dst = Super::tryCorkReserve(key.length() + 2 + value.length() + 2)) {
+            /* An empty view may have no data, and memcpy must not be given a null pointer */
+            if (key.length()) {
+                memcpy(dst, key.data(), key.length());
+            }
+            memcpy(dst + key.length(), ": ", 2);
+            if (value.length()) {
+                memcpy(dst + key.length() + 2, value.data(), value.length());
+            }
+            memcpy(dst + key.length() + 2 + value.length(), "\r\n", 2);
+            return this;
+        }
+
         Super::write(key.data(), (int) key.length());
         Super::write(": ", 2);
         Super::write(value.data(), (int) value.length());
@@ -440,13 +489,9 @@ public:
 
     /* Write an HTTP header with unsigned int value */
     HttpResponse *writeHeader(std::string_view key, uint64_t value) {
-        writeStatus(HTTP_200_OK);
-
-        Super::write(key.data(), (int) key.length());
-        Super::write(": ", 2);
-        writeUnsigned64(value);
-        Super::write("\r\n", 2);
-        return this;
+        char buf[20];
+        int length = utils::u64toa(value, buf);
+        return writeHeader(key, std::string_view(buf, (size_t) length));
     }
 
     /* Begin writing the response body. Useful for chunked encodings whose first chunk is not yet known */
