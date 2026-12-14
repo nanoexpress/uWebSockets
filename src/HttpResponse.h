@@ -103,8 +103,10 @@ private:
 
     /* Called only once per request */
     void writeMark() {
-        /* Date is always written */
-        writeHeader("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_context_loop(SSL, (us_socket_context(SSL, (us_socket_t *) this)))))->date, 29));
+        /* Date is written unless omitDate() said otherwise */
+        if (!(getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_DATE)) {
+            writeHeader("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_context_loop(SSL, (us_socket_context(SSL, (us_socket_t *) this)))))->date, 29));
+        }
 
         /* You can disable this altogether */
 #ifndef UWS_HTTPRESPONSE_NO_WRITEMARK
@@ -135,8 +137,10 @@ private:
              * It is a connection close when either of the two parties say so but the
              * one party must tell the other one so.
              *
-             * This check also serves to limit writing the header only once. */
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) == 0) {
+             * This check also serves to limit writing the header only once. Once the head is out
+             * (a write or a first tryEnd ended it) the connection is still closed, but nothing more
+             * can be said in the head. */
+            if ((httpResponseData->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) == 0) {
                 writeHeader("Connection", "close");
             }
 
@@ -433,6 +437,25 @@ public:
         return this;
     }
 
+    /* Writes an interim response (1xx) ahead of the response, as writeContinue does 100 Continue: the
+     * status, as "103 Early Hints", and header lines as writeHeaderLines takes them. Any number of them,
+     * while nothing of the response itself is written: nothing is written after that */
+    HttpResponse *writeInterim(std::string_view status, std::string_view lines = {}) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED) {
+            return this;
+        }
+        Super::write("HTTP/1.1 ", 9);
+        if (status.length()) {
+            Super::write(status.data(), (int) status.length());
+        }
+        Super::write("\r\n", 2);
+        if (lines.length()) {
+            Super::write(lines.data(), (int) lines.length());
+        }
+        Super::write("\r\n", 2);
+        return this;
+    }
+
     /* Write the HTTP status */
     HttpResponse *writeStatus(std::string_view status) {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
@@ -459,6 +482,17 @@ public:
         Super::write("HTTP/1.1 ", 9);
         Super::write(status.data(), (int) status.length());
         Super::write("\r\n", 2);
+        return this;
+    }
+
+    /* Writes header lines as they are, "Name: value\r\n" each: several headers in one write */
+    HttpResponse *writeHeaderLines(std::string_view lines) {
+        writeStatus(HTTP_200_OK);
+
+        /* An empty view may have no data, and memcpy must not be given a null pointer */
+        if (lines.length()) {
+            Super::write(lines.data(), (int) lines.length());
+        }
         return this;
     }
 
@@ -564,6 +598,26 @@ public:
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
 
         httpResponseData->offset = offset;
+    }
+
+    /* Leave the Date header out of this response. Call before anything of the head is written */
+    HttpResponse *omitDate() {
+        getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WITHOUT_DATE;
+        return this;
+    }
+
+    /* Whether the connection is closed once this response is sent: the request asked for it (an
+     * HTTP/1.0 request, or Connection: close), or end or closeConnectionAfterResponse was told to */
+    bool closesConnection() {
+        return getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+    }
+
+    /* Closes the connection once this response is sent, whatever ends it, as end(data, true) does,
+     * but writes nothing: Connection: close is to be written with the other headers. end(data, true)
+     * does not write it again then */
+    HttpResponse *closeConnectionAfterResponse() {
+        getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+        return this;
     }
 
     /* Checking if we have fully responded and are ready for another request */
