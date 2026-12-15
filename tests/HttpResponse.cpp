@@ -389,6 +389,16 @@ int main() {
             res->write("hello world");
             res->end();
         });
+    }).get("/try-end-empty", [](auto *res, auto * /*req*/) {
+        res->onAborted([]() {});
+        res->cork([res]() {
+            /* An empty chunk with a total ends nothing: the body is still to come */
+            if (res->tryEnd("", 3) != std::pair<bool, bool>{true, false}) {
+                std::cerr << "tryEnd(\"\", 3) ended the response" << std::endl;
+                std::abort();
+            }
+            res->tryEnd("abc", 3);
+        });
     }).get("/backpressure", [&](auto *res, auto * /*req*/) {
         res->onAborted([]() {});
         res->cork([res]() {
@@ -447,6 +457,15 @@ int main() {
         expectChunked(port, "/write-end-data", "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
         expectChunked(port, "/empty-write", "0\r\n\r\n");
         expectChunked(port, "/hex-size", "b\r\nhello world\r\n0\r\n\r\n");
+
+        std::string tryEndEmpty = request(port, "/try-end-empty");
+        if (tryEndEmpty.find("Content-Length: 3\r\n") == std::string::npos || bodyOf(tryEndEmpty) != "abc") {
+            std::cerr << "/try-end-empty: ";
+            dump(tryEndEmpty);
+            std::cerr << std::endl;
+            std::abort();
+        }
+        std::cout << "OK /try-end-empty" << std::endl;
 
         std::string response = requestAfterBackpressure(port, "/backpressure", backpressureWritten);
         if (response.find("Transfer-Encoding: chunked\r\n") == std::string::npos) {
