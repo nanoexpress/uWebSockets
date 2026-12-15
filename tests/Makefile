@@ -15,6 +15,14 @@ default:
 	./HttpParser
 	$(CXX) -std=c++17 -fsanitize=address ProxyParser.cpp -o ProxyParser
 	./ProxyParser
+	$(CXX) -std=c++17 -fsanitize=address -I../uSockets/src Portability.cpp -o Portability
+	./Portability > Portability.txt
+	$(CXX) -std=c++17 -fsanitize=address -I../uSockets/src -DUWS_NO_SIMD -funsigned-char Portability.cpp -o Portability
+	./Portability | diff Portability.txt -
+ifeq ($(shell uname -m),x86_64)
+	$(CXX) -std=c++17 -fsanitize=address -I../uSockets/src -march=x86-64-v3 Portability.cpp -o Portability
+	./Portability | diff Portability.txt -
+endif
 	$(MAKE) -C ../uSockets
 	$(CXX) -std=c++17 -fsanitize=address -flto=auto -I../src -I../uSockets/src HttpResponse.cpp ../uSockets/*.o -lz -pthread -o HttpResponse
 	./HttpResponse
