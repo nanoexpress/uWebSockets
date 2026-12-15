@@ -170,6 +170,9 @@ public:
             /* We have 0 family by default, and UNSPEC is 0 as well */
             family = header.fam;
 
+            /* What a short address block lacks is zeros: "= {}" above zeroes only the first member of the union
+             * with clang (gcc zeroes all of it), and a socket's memory holds what a former one left there */
+            memset(&addr, 0, sizeof(addr));
             memcpy(&addr, data.data() + 16, hostLength);
 
             done = true;
