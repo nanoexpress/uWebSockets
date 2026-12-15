@@ -629,13 +629,20 @@ public:
 
     /* Read no more of the request until resume() or the end of the response: the client is held back by TCP. The
      * response is sent as ever. What was read already still comes to onData: the rest of one read, and one read more
-     * when called from onWritable. The client has no timeout then, but for a response it does not take */
+     * when called from onWritable. The client has the timeout of pauseTimeout() then, but for a response it does not
+     * take. Called after the end of the response, it holds back the rest of the body */
     HttpResponse *pause() {
         Super::stopReading(AsyncSocketData<SSL>::PAUSE);
         if (!Super::isWaitingToWrite()) {
-            Super::timeout(0);
+            Super::timeout(pauseTimeout());
         }
         return this;
+    }
+
+    /* None (0) while the application works on the response. After it nothing else would tell that nobody resumes, or
+     * that the client has left: long enough to work through one read (LIBUS_RECV_BUFFER_LENGTH) at 10 kB/s */
+    unsigned int pauseTimeout() {
+        return hasResponded() ? 60 : 0;
     }
 
     /* Read on. The client then has its timeout again to send a request, or more of a body that onData takes */
