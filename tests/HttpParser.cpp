@@ -1,8 +1,58 @@
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <vector>
 
 #include "../src/HttpParser.h"
+
+static void require(bool ok, const std::string &what) {
+    if (!ok) {
+        std::cerr << "Failed: " << what << std::endl;
+        std::exit(1);
+    }
+}
+
+/* What a parser made of requests that came in the given reads. The data handler returns atEnd at the end of a request */
+struct Parsed {
+    int requests = 0;
+    int ends = 0;
+    void *returned = nullptr;
+    unsigned int err = 0;
+
+    bool accepted() {
+        return returned == (void *) 13;
+    }
+};
+
+static Parsed parse(std::vector<std::string> reads, void *atEnd = nullptr) {
+    Parsed parsed;
+    uWS::HttpParser parser;
+    for (std::string &read : reads) {
+        unsigned int length = (unsigned int) read.size();
+        read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
+        auto [err, returned] = parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&parsed](void *s, uWS::HttpRequest *req) -> void * {
+            parsed.requests++;
+            return s;
+        }, [&parsed, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
+            if (remaining) {
+                return s;
+            }
+            parsed.ends++;
+            return atEnd ? atEnd : s;
+        });
+        parsed.err = err;
+        parsed.returned = returned;
+        if (!parsed.accepted()) {
+            break;
+        }
+    }
+    return parsed;
+}
+
+/* The request cut in two reads at the given byte */
+static std::vector<std::string> cut(const std::string &request, size_t at) {
+    return {request.substr(0, at), request.substr(at)};
+}
 
 int main() {
     /* RFC 9112 3.2: the request target is visible ASCII, so raw UTF-8 and DEL get a 400.
@@ -202,4 +252,17 @@ int main() {
             return 1;
         }
     }
+
+    /* The end of a request is told once: for one without a body also when its head came in two reads, for a chunked
+     * one only after its trailers. A data handler that returns PAUSEPTR there stops the parser, which tells how many
+     * bytes it left behind */
+    require(parse({"POST / HTTP/1.1\r\nHost: a\r\nContent-Le", "ngth: 0\r\n\r\n"}).ends == 1, "Content-Length: 0 behind a head in two reads");
+    std::string chunkedRequest = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n";
+    require(parse({chunkedRequest, "X: 1\r\n"}).ends == 0, "the end of a chunked request before its trailers");
+    require(parse({chunkedRequest, "X: 1\r\n", "\r\n"}).ends == 1, "the end of a chunked request after its trailers");
+    std::string second = "GET /b HTTP/1.1\r\nHost: a\r\n\r\n";
+    Parsed paused = parse({"GET /a HTTP/1.1\r\nHost: a\r\n\r\n" + second}, uWS::PAUSEPTR);
+    require(paused.requests == 1 && paused.returned == uWS::PAUSEPTR && paused.err == second.length(), "PAUSEPTR at the end of a request");
+
+    std::cout << "ALL PARSER CASES DONE" << std::endl;
 }

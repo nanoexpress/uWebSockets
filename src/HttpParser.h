@@ -61,6 +61,8 @@ namespace uWS {
 /* We require at least this much post padding */
 static const unsigned int MINIMUM_HTTP_POST_PADDING = 32;
 static void *FULLPTR = (void *)~(uintptr_t)0;
+/* What the data handler returns at the end of a request, in place of its user, when no other request is to be parsed */
+static void *PAUSEPTR = (void *)(~(uintptr_t)0 - 1);
 
 /* STL needs one of these */
 template <typename T>
@@ -671,6 +673,37 @@ private:
         return invalid;
     }
     
+    /* Emits what is here of the body that remainingStreamingBytes stands for and moves data and length past it.
+     * Returns what the data handler did, or fullptr for an invalid chunked encoding. The end is emitted once the
+     * whole message is here, for a chunked one with its trailer section, so that the handler can return pauseptr there.
+     * Nothing of this parser is touched after a handler that did not return user: it may be gone. */
+    void *consumeBody(char *&data, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
+        if (isParsingChunkedEncoding(remainingStreamingBytes)) {
+            std::string_view dataToConsume(data, length);
+            for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
+                /* The remaining length is practically infinity until the zero size chunk, which ends the message below */
+                if (chunk.length()) {
+                    void *returnedUser = dataHandler(user, chunk, UINT64_MAX);
+                    if (returnedUser != user) {
+                        return returnedUser;
+                    }
+                }
+            }
+            if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+                return FULLPTR;
+            }
+            data = (char *) dataToConsume.data();
+            length = (unsigned int) dataToConsume.length();
+            return remainingStreamingBytes ? user : dataHandler(user, {}, 0);
+        }
+
+        std::string_view chunk(data, (size_t) std::min<uint64_t>(remainingStreamingBytes, length));
+        data += chunk.length();
+        length -= (unsigned int) chunk.length();
+        remainingStreamingBytes -= chunk.length();
+        return dataHandler(user, chunk, remainingStreamingBytes);
+    }
+
     /* This is the only caller of getHeaders and is thus the deepest part of the parser.
      * From here we return either [consumed, user] for "keep going",
       * or [consumed, nullptr] for "break; I am closed or upgraded to websocket"
@@ -811,21 +844,6 @@ private:
                  * This could be made stricter but makes no difference either way, unless forwarding the identical message as a proxy. */
 
                 remainingStreamingBytes = STATE_IS_CHUNKED;
-                /* If consume minimally, we do not want to consume anything but we want to mark this as being chunked */
-                if (!CONSUME_MINIMALLY) {
-                    /* Go ahead and parse it (todo: better heuristics for emitting FIN to the app level) */
-                    std::string_view dataToConsume(data, length);
-                    for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
-                        dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
-                    }
-                    if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
-                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                    }
-                    unsigned int consumed = (length - (unsigned int) dataToConsume.length());
-                    data = (char *) dataToConsume.data();
-                    length = (unsigned int) dataToConsume.length();
-                    consumedTotal += consumed;
-                }
             } else if (contentLengthString.data() != nullptr) {
 
                 /* Content-Length must be the same */
@@ -839,22 +857,21 @@ private:
                     /* Parser error */
                     return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                 }
-
-                if (!CONSUME_MINIMALLY) {
-                    unsigned int emittable = (unsigned int) std::min<uint64_t>(remainingStreamingBytes, length);
-                    dataHandler(user, std::string_view(data, emittable), remainingStreamingBytes - emittable);
-                    remainingStreamingBytes -= emittable;
-
-                    data += emittable;
-                    length -= emittable;
-                    consumedTotal += emittable;
-                }
-            } else {
-                /* If we came here without a body; emit an empty data chunk to signal no data */
-                dataHandler(user, {}, 0);
             }
 
-            /* Consume minimally should break as easrly as possible */
+            /* Consume minimally should break as early as possible, the body is not in this buffer */
+            if (CONSUME_MINIMALLY && remainingStreamingBytes) {
+                break;
+            }
+
+            /* Without a body this emits an empty data chunk to signal no data */
+            unsigned int before = length;
+            returnedUser = consumeBody(data, length, user, dataHandler);
+            consumedTotal += before - length;
+            if (returnedUser != user) {
+                return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : consumedTotal, returnedUser};
+            }
+
             if (CONSUME_MINIMALLY) {
                 break;
             }
@@ -867,45 +884,22 @@ private:
     }
 
 public:
+    /* Whether the body of a request is still coming in */
+    bool isStreamingBody() {
+        return remainingStreamingBytes;
+    }
+
+    /* Returns [0, user], or [0, what a handler returned in place of it], or [how much at the end of data was not parsed, pauseptr],
+     * or [error, fullptr] */
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
         HttpRequest req;
 
         if (remainingStreamingBytes) {
-
-            /* It's either chunked or with a content-length */
-            if (isParsingChunkedEncoding(remainingStreamingBytes)) {
-                std::string_view dataToConsume(data, length);
-                for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
-                    /* If we got the zero size chunk, maxRemainingBodyLength is 0, else it is practically infinity */
-                    dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
-                }
-                if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-                data = (char *) dataToConsume.data();
-                length = (unsigned int) dataToConsume.length();
-            } else {
-                // this is exactly the same as below!
-                // todo: refactor this
-                if (remainingStreamingBytes >= length) {
-                    void *returnedUser = dataHandler(user, std::string_view(data, length), remainingStreamingBytes - length);
-                    remainingStreamingBytes -= length;
-                    return {0, returnedUser};
-                } else {
-                    void *returnedUser = dataHandler(user, std::string_view(data, remainingStreamingBytes), 0);
-
-                    data += (unsigned int) remainingStreamingBytes;
-                    length -= (unsigned int) remainingStreamingBytes;
-
-                    remainingStreamingBytes = 0;
-
-                    if (returnedUser != user) {
-                        return {0, returnedUser};
-                    }
-                }
+            void *returnedUser = consumeBody(data, length, user, dataHandler);
+            if (returnedUser != user) {
+                return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : length, returnedUser};
             }
-
         } else if (fallback.length()) {
             unsigned int had = (unsigned int) fallback.length();
 
@@ -915,9 +909,13 @@ public:
             fallback.reserve(fallback.length() + maxCopyDistance + std::max<unsigned int>(MINIMUM_HTTP_POST_PADDING, sizeof(std::string)));
             fallback.append(data, maxCopyDistance);
 
+            /* The request points into this, also after its handler has closed the socket and this parser is gone */
+            std::string head = std::move(fallback);
+            fallback.clear();
+
             // break here on break
-            std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<true>(fallback.data(), (unsigned int) fallback.length(), user, reserved, &req, requestHandler, dataHandler);
-            if (consumed.second != user) {
+            std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<true>(head.data(), (unsigned int) head.length(), user, reserved, &req, requestHandler, dataHandler);
+            if (consumed.second != user && consumed.second != PAUSEPTR) {
                 return consumed;
             }
 
@@ -926,52 +924,30 @@ public:
                 /* This logic assumes that we consumed everything in fallback buffer.
                  * This is critically important, as we will get an integer overflow in case
                  * of "had" being larger than what we consumed, and that we would drop data */
-                fallback.clear();
                 data += consumed.first - had;
                 length -= consumed.first - had;
 
+                void *returnedUser = consumed.second;
                 if (remainingStreamingBytes) {
-                    /* It's either chunked or with a content-length */
-                    if (isParsingChunkedEncoding(remainingStreamingBytes)) {
-                        std::string_view dataToConsume(data, length);
-                        for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
-                            dataHandler(user, chunk, chunk.length() ? UINT64_MAX : 0);
-                        }
-                        if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
-                            return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                        }
-                        data = (char *) dataToConsume.data();
-                        length = (unsigned int) dataToConsume.length();
-                    } else {
-                        // this is exactly the same as above!
-                        if (remainingStreamingBytes >= (unsigned int) length) {
-                            void *returnedUser = dataHandler(user, std::string_view(data, length), remainingStreamingBytes - (unsigned int) length);
-                            remainingStreamingBytes -= length;
-                            return {0, returnedUser};
-                        } else {
-                            void *returnedUser = dataHandler(user, std::string_view(data, remainingStreamingBytes), 0);
-
-                            data += (unsigned int) remainingStreamingBytes;
-                            length -= (unsigned int) remainingStreamingBytes;
-
-                            remainingStreamingBytes = 0;
-
-                            if (returnedUser != user) {
-                                return {0, returnedUser};
-                            }
-                        }
-                    }
+                    returnedUser = consumeBody(data, length, user, dataHandler);
+                }
+                if (returnedUser != user) {
+                    return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : length, returnedUser};
                 }
 
             } else {
-                if (fallback.length() == MAX_FALLBACK_SIZE) {
+                if (head.length() == MAX_FALLBACK_SIZE) {
                     return {HTTP_ERROR_400_BAD_REQUEST /*HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE*/, FULLPTR};
                 }
+                fallback = std::move(head);
                 return {0, user};
             }
         }
 
         std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<false>(data, length, user, reserved, &req, requestHandler, dataHandler);
+        if (consumed.second == PAUSEPTR) {
+            return {length - consumed.first, PAUSEPTR};
+        }
         if (consumed.second != user) {
             return consumed;
         }

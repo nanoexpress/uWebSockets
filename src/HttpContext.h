@@ -139,6 +139,11 @@ private:
 
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 
+            /* No request is handled after the one that asked for the connection to be closed (RFC 9112 9.6) */
+            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) && !httpResponseData->isStreamingBody()) {
+                return s;
+            }
+
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
 
@@ -230,7 +235,7 @@ private:
                 /* Continue parsing */
                 return s;
 
-            }, [httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+            }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
                 /* We always get an empty chunk even if there is no data */
                 if (httpResponseData->inStream) {
 
@@ -251,6 +256,11 @@ private:
                     /* We might respond in the handler, so do not change timeout after this */
                     httpResponseData->inStream(data, maxRemainingBodyLength);
 
+                    /* Was the socket deleted due to upgrade? */
+                    if (httpContextData->upgradedWebSocket) {
+                        return nullptr;
+                    }
+
                     /* Was the socket closed? */
                     if (us_socket_is_closed(SSL, (struct us_socket_t *) user)) {
                         return nullptr;
@@ -267,6 +277,11 @@ private:
                         httpResponseData->inStream = nullptr;
                     }
                 }
+
+                /* What follows the last request of a connection is not parsed */
+                if (maxRemainingBodyLength == 0 && (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) {
+                    return PAUSEPTR;
+                }
                 return user;
             });
 
@@ -282,6 +297,11 @@ private:
                 us_socket_close(SSL, s, 0, nullptr);
                 /* This just makes the following code act as if the socket was closed from error inside the parser. */
                 returnedSocket = nullptr;
+            }
+
+            /* The bytes behind the last request of a connection are dropped */
+            if (returnedSocket == PAUSEPTR) {
+                returnedSocket = s;
             }
 
             /* We need to uncork in all cases, except for nullptr (closed socket, or upgraded socket) */
