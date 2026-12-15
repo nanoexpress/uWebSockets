@@ -47,8 +47,7 @@ private:
     static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
 
     /* Requests behind one that is not done are held. From MAX_FALLBACK_SIZE bytes of them on the socket is not read,
-     * but uSockets reads on after a read that filled its buffer and after a write that failed: past this many bytes
-     * the connection is closed */
+     * and what was read by then adds a read or two. Past this many bytes the connection is closed */
     static const unsigned int HTTP_MAX_HELD_BYTES = 16 * LIBUS_RECV_BUFFER_LENGTH;
 
     us_loop_t *getLoop() {
@@ -95,7 +94,7 @@ private:
     static void throttleHeld(us_socket_t *s) {
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
         if (httpResponseData->held && httpResponseData->held->length() >= MAX_FALLBACK_SIZE) {
-            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s) & AsyncSocket<SSL>::POLL_WRITABLE);
+            ((AsyncSocket<SSL> *) s)->stopReading(AsyncSocketData<SSL>::HELD_REQUESTS);
         }
     }
 
@@ -277,8 +276,9 @@ private:
                     std::terminate();
                 }
 
-                /* If we have not responded and we have a data handler, we need to timeout to enfore client sending the data */
-                if (!((HttpResponse<SSL> *) s)->hasResponded() && httpResponseData->inStream) {
+                /* If we have not responded and we have a data handler, we need to timeout to enfore client sending the data,
+                 * unless it is the application that holds the data back */
+                if (!((HttpResponse<SSL> *) s)->hasResponded() && httpResponseData->inStream && !httpResponseData->isPaused()) {
                     us_socket_timeout(SSL, (us_socket_t *) s, HTTP_IDLE_TIMEOUT_S);
                 }
 
@@ -291,9 +291,11 @@ private:
 
                     /* Todo: can this handle timeout for non-post as well? */
                     if (maxRemainingBodyLength == 0) {
-                        /* If we just got the last chunk (or empty chunk), disable timeout, unless a file is being sent */
-                        us_socket_timeout(SSL, (struct us_socket_t *) user, httpResponseData->file ? LIBUS_TIMEOUT_GRANULARITY : 0);
-                    } else {
+                        /* If we just got the last chunk (or empty chunk), disable timeout, unless the client has to take the
+                         * response or, after that, to send another request. A file has a tick of its own */
+                        bool waitsForClient = ((AsyncSocket<SSL> *) user)->isWaitingToWrite() || ((HttpResponse<SSL> *) user)->hasResponded();
+                        us_socket_timeout(SSL, (struct us_socket_t *) user, httpResponseData->file ? LIBUS_TIMEOUT_GRANULARITY : waitsForClient ? HTTP_IDLE_TIMEOUT_S : 0);
+                    } else if (!httpResponseData->isPaused()) {
                         /* We still have some more data coming in later, so reset timeout */
                         /* Only reset timeout if we got enough bytes (16kb/sec) since last time we reset here */
                         httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
@@ -420,12 +422,7 @@ private:
         /* Go on with the requests that were held behind one that now is done */
         static constexpr auto handleHeld = [](us_socket_t *s) -> us_socket_t * {
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
-            if (us_socket_is_closed(SSL, s) || !httpResponseData->held) {
-                return s;
-            }
-            if (!httpResponseData->isReadyForRequest()) {
-                /* Not done yet, and a write that failed has the socket read again */
-                throttleHeld(s);
+            if (us_socket_is_closed(SSL, s) || !httpResponseData->held || !httpResponseData->isReadyForRequest()) {
                 return s;
             }
 
@@ -433,8 +430,10 @@ private:
             std::unique_ptr<BackPressure> held = std::move(httpResponseData->held);
             unsigned int length = (unsigned int) held->length();
             held->resize(length + MINIMUM_HTTP_POST_PADDING);
-            /* Read the socket again, which throttleHeld stopped: if what is left of this is held again, it stops again */
-            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s) | AsyncSocket<SSL>::POLL_READABLE);
+            /* Nothing is left to write. Read the socket again, which throttleHeld stopped: if what is left of this is
+             * held again, it stops again */
+            httpResponseData->readingStoppedBy &= ~AsyncSocketData<SSL>::HELD_REQUESTS;
+            ((AsyncSocket<SSL> *) s)->changePoll(AsyncSocket<SSL>::POLL_READABLE);
             auto [returnedSocket, left] = handleData(s, (char *) held->data(), (int) length);
             if (left) {
                 held->resize(length);
@@ -457,12 +456,16 @@ private:
 
             /* Does this belong to requests that have to wait? */
             if (!httpResponseData->isStreamingBody() && (httpResponseData->held || !httpResponseData->isReadyForRequest())) {
-                return hold(s, data, (size_t) length);
+                s = hold(s, data, (size_t) length);
+            } else {
+                auto [returnedSocket, left] = handleData(s, data, length);
+                s = left ? hold(returnedSocket, data + length - left, left) : returnedSocket;
             }
 
-            auto [returnedSocket, left] = handleData(s, data, length);
-            return left ? hold(returnedSocket, data + length - left, left) : returnedSocket;
+            /* The TLS layer of uSockets comes in between, and always needs the socket back */
+            return SSL ? s : AsyncSocket<SSL>::afterRead(s, length);
         });
+        AsyncSocket<SSL>::splitTlsReads(getSocketContext());
 
         /* Handle HTTP write out (note: SSL_read may trigger this spuriously, the app need to handle spurious calls) */
         us_socket_context_on_writable(SSL, getSocketContext(), [](us_socket_t *s) {
@@ -475,28 +478,25 @@ private:
                 return handleHeld(s);
             }
 
+            /* Drain any socket buffer, this might empty our backpressure and thus finish the request */
+            bool drained = !asyncSocket->write(nullptr, 0, true, 0).second;
+
             /* Ask the developer to write data and return success (true) or failure (false), OR skip sending anything and return success (true). */
-            if (httpResponseData->onWritable) {
+            if (drained && httpResponseData->onWritable) {
                 /* We are now writable, so hang timeout again, the user does not have to do anything so we should hang until end or tryEnd rearms timeout */
                 us_socket_timeout(SSL, s, 0);
 
-                /* We expect the developer to return whether or not write was successful (true).
-                 * If write was never called, the developer should still return true so that we may drain. */
-                bool success = httpResponseData->callOnWritable(httpResponseData->offset);
+                /* The developer returns whether or not write was successful, but nothing depends on it: after one that
+                 * was not we are called again, and one that ended the response lets the next request go on */
+                httpResponseData->callOnWritable(httpResponseData->offset);
 
-                /* The developer indicated that their onWritable failed. */
-                if (!success) {
-                    /* Skip testing if we can drain anything since that might perform an extra syscall */
-                    return s;
-                }
-
-                /* We don't want to fall through since we don't want to mess with timeout.
-                 * It makes little sense to drain any backpressure when the user has registered onWritable. */
+                /* We don't want to fall through since we don't want to mess with timeout. */
                 return handleHeld(s);
             }
 
-            /* Drain any socket buffer, this might empty our backpressure and thus finish the request */
-            /*auto [written, failed] = */asyncSocket->write(nullptr, 0, true, 0);
+            /* Expect another writable event, or another request within the timeout, unless it is the application that
+             * goes on */
+            asyncSocket->timeout(drained && httpResponseData->isPaused() ? 0 : HTTP_IDLE_TIMEOUT_S);
 
             /* Should we close this connection after a response - and is this response really done? */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
@@ -509,9 +509,6 @@ private:
                     }
                 }
             }
-
-            /* Expect another writable event, or another request within the timeout */
-            asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
 
             return handleHeld(s);
         });

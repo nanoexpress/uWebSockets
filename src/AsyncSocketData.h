@@ -82,6 +82,15 @@ struct AsyncSocketData {
     int remoteAddressLength = 0;
 #endif
 
+    /* Which of these stopped the reading of this socket, see AsyncSocket::stopReading */
+    enum { PAUSE = 1, HELD_REQUESTS = 2 };
+    int readingStoppedBy = 0;
+
+    /* Whether the application holds the other side back */
+    bool isPaused() {
+        return readingStoppedBy & PAUSE;
+    }
+
     /* Allow move constructing us */
     AsyncSocketData(BackPressure &&backpressure) : buffer(std::move(backpressure)) {
 

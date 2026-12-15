@@ -3,10 +3,12 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -314,6 +316,64 @@ static void expectChunked(int port, const char *path, std::string_view expectedB
     std::cout << "OK " << path << std::endl;
 }
 
+/* Uploads length bytes to path, with a request behind them, and reads nothing until the server takes no more. Then the
+ * answer has to come whole: expectedBody, or else the upload itself */
+static void expectUpload(int port, const char *path, size_t length, std::string_view expectedBody = {}) {
+    std::string body;
+    while (body.length() < length) {
+        body += std::to_string(body.length()) + " ";
+    }
+    body.resize(length);
+    if (expectedBody.empty()) {
+        expectedBody = body;
+    }
+    std::string bytes = std::string("POST ") + path + " HTTP/1.1\r\nHost: a\r\nContent-Length: " + std::to_string(length) + "\r\n\r\n" + body
+        + "GET /text HTTP/1.0\r\n\r\n";
+
+    int fd = (int) ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t) port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, (sockaddr *) &addr, sizeof(addr)) != 0) {
+        std::cerr << "connect failed: " << std::strerror(errno) << std::endl;
+        std::abort();
+    }
+
+    std::string response;
+    std::string buf(256 * 1024, 0);
+    size_t sent = 0;
+    size_t sentBeforeReading = 0;
+    while (true) {
+        pollfd poll{fd, (short) ((sent < bytes.length() ? POLLOUT : 0) | (sentBeforeReading ? POLLIN : 0)), 0};
+        if (::poll(&poll, 1, sentBeforeReading ? 5000 : 300) == 0) {
+            if (sentBeforeReading) {
+                std::cerr << path << " stalled after " << sent << " bytes sent and " << response.length() << " received" << std::endl;
+                std::abort();
+            }
+            sentBeforeReading = sent;
+        }
+        if (poll.revents & POLLOUT) {
+            sent += (size_t) std::max<ssize_t>(0, ::send(fd, bytes.data() + sent, bytes.length() - sent, MSG_DONTWAIT | MSG_NOSIGNAL));
+        }
+        if (poll.revents & ~POLLOUT) {
+            ssize_t n = ::recv(fd, buf.data(), buf.length(), MSG_DONTWAIT);
+            if (n <= 0) {
+                break;
+            }
+            response.append(buf.data(), (size_t) n);
+        }
+    }
+    ::close(fd);
+
+    std::string_view next = "\r\n\r\nhello";
+    if (bodyOf(response).substr(0, expectedBody.length()) != expectedBody || response.length() < next.length() || response.substr(response.length() - next.length()) != next) {
+        std::cerr << path << ": " << response.length() << " bytes came back for " << sent << " sent" << std::endl;
+        std::abort();
+    }
+    std::cout << "OK " << path << " (" << sentBeforeReading << " of " << bytes.length() << " bytes taken while no answer was read)" << std::endl;
+}
+
 /* An open file with this content, which has no name any more */
 static int makeFile(const std::string &content) {
     int fd = ::open("HttpResponse.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -330,6 +390,7 @@ int main() {
     int port = 0;
     std::atomic<bool> backpressureWritten{false};
     std::atomic<int> bigServed{0};
+    std::atomic<size_t> mostWaiting{0};
     std::string content(8000000, '0');
     for (size_t i = 0; i < content.size(); i++) {
         content[i] = (char) ('0' + i * i % 101 % 10);
@@ -465,6 +526,41 @@ int main() {
             res->end();
         });
         backpressureWritten.store(true);
+    }).post("/echo", [&mostWaiting](auto *res, auto *req) {
+        /* Sends the body back as the client takes it, and holds the rest of it back meanwhile */
+        auto waiting = std::make_shared<std::string>();
+        auto send = [res, waiting, length = std::stoull(std::string(req->getHeader("content-length")))]() {
+            uintmax_t offset = res->getWriteOffset();
+            auto [ok, done] = res->tryEnd(*waiting, length);
+            if (!done) {
+                waiting->erase(0, (size_t) (res->getWriteOffset() - offset));
+            }
+            return ok;
+        };
+        res->onAborted([]() {});
+        res->onData([res, waiting, send, &mostWaiting](std::string_view data, bool /*isLast*/) {
+            waiting->append(data);
+            mostWaiting = std::max(mostWaiting.load(), waiting->length());
+            if (!send()) {
+                res->pause();
+            }
+        });
+        res->onWritable([res, send](uintmax_t /*offset*/) {
+            if (send()) {
+                res->resume();
+            }
+            return true;
+        });
+    }).post("/file-and-pause", [&](auto *res, auto * /*req*/) {
+        /* The file goes out while the upload is held back */
+        auto taken = std::make_shared<size_t>(0);
+        res->onData([taken](std::string_view data, bool /*isLast*/) {
+            *taken += data.length();
+        });
+        res->pause();
+        res->sendFile(::dup(file), 0, content.size(), [&mostWaiting, taken](bool /*sent*/) {
+            mostWaiting = *taken;
+        });
     }).any("/file", [&](auto *res, auto *req) {
         /* The file from its second byte on, as many as the query says */
         auto ended = std::make_shared<bool>(false);
@@ -519,7 +615,7 @@ int main() {
         return 1;
     }
 
-    std::thread client([loop, &app, port, &backpressureWritten, &bigServed, &content, &fileWritten, &filesSent, &filesCut]() {
+    std::thread client([loop, &app, port, &backpressureWritten, &bigServed, &content, &fileWritten, &filesSent, &filesCut, &mostWaiting]() {
         expectChunked(port, "/write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-end", "0\r\n\r\n");
@@ -643,6 +739,15 @@ int main() {
                 std::abort();
             }
             std::cout << "OK " << bigServed.load() << " of " << requests << " unread answers" << std::endl;
+        }
+
+        /* A pause stops the reading alone, at once, until resume() */
+        for (auto [path, expectedBody] : {std::pair{"/echo", std::string_view()}, std::pair{"/file-and-pause", std::string_view(content)}}) {
+            expectUpload(port, path, 64 * 1024 * 1024, expectedBody);
+            if (mostWaiting.load() > 4 * LIBUS_RECV_BUFFER_LENGTH) {
+                std::cerr << path << ": " << mostWaiting.load() << " bytes came in spite of the pause" << std::endl;
+                std::abort();
+            }
         }
 
         loop->defer([&app]() {

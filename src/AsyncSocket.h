@@ -24,6 +24,7 @@
  * to unsigned length for everything to/from uSockets - this would however remove the opportunity
  * to signal error with -1 (which is how the entire UNIX syscalling is built). */
 
+#include <algorithm>
 #include <cstring>
 #include <iostream>
 
@@ -31,6 +32,14 @@
 
 #include "LoopData.h"
 #include "AsyncSocketData.h"
+
+/* (the C++ of a program with TLS needs the define that uSockets is built with) */
+#ifdef LIBUS_USE_OPENSSL
+/* What uSockets calls with the data it read from a TLS socket, see splitTlsReads. It is in src/crypto/openssl.c of
+ * uSockets, but in none of its headers */
+struct us_internal_ssl_socket_t;
+extern "C" us_internal_ssl_socket_t *ssl_on_data(us_internal_ssl_socket_t *s, void *data, int length);
+#endif
 
 namespace uWS {
 
@@ -61,31 +70,76 @@ private:
     static const int POLL_WRITABLE = 2;
 #endif
 
-    /* Poll for these events from now on */
+    /* Poll for these events from now on, but not for readable ones while reading is stopped */
     void changePoll(int events) {
+        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+            return;
+        }
+        if (getAsyncSocketData()->readingStoppedBy) {
+            events &= POLL_WRITABLE;
+        }
         us_poll_change((us_poll_t *) this, us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this)), events);
     }
 
-    /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
-    void throttle_helper(int toggle) {
-        /* These should be exposed by uSockets */
-        static thread_local int us_events[2] = {0, 0};
+    /* Read no more from the socket, so that TCP holds the other side back. Nothing else stops: what waits to be
+     * written is written. The socket is read again once every reason to stop is taken back */
+    void stopReading(int reason) {
+        getAsyncSocketData()->readingStoppedBy |= reason;
+        changePoll(us_poll_events((us_poll_t *) this));
+    }
 
-        struct us_poll_t *p = (struct us_poll_t *) this;
-        struct us_loop_t *loop = us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this));
+    void startReading(int reason) {
+        getAsyncSocketData()->readingStoppedBy &= ~reason;
+        changePoll(us_poll_events((us_poll_t *) this) | POLL_READABLE);
+    }
 
-        if (toggle) {
-            /* Pause */
-            int events = us_poll_events(p);
-            if (events) {
-                us_events[getBufferedAmount() ? 1 : 0] = events;
-            }
-            us_poll_change(p, loop, 0);
-        } else {
-            /* Resume */
-            int events = us_events[getBufferedAmount() ? 1 : 0];
-            us_poll_change(p, loop, events);
+    /* Whether the socket waits for the other side to take what was written */
+    bool isWaitingToWrite() {
+        return us_poll_events((us_poll_t *) this) & POLL_WRITABLE;
+    }
+
+    /* uSockets polls for both events after a write that did not go out whole, and under TLS also after one that
+     * did in a second try: where reading is stopped, it stays so */
+    int writeToSocket(const char *src, int length, int msgMore) {
+        int written = us_socket_write(SSL, (us_socket_t *) this, src, length, msgMore);
+        if (getAsyncSocketData()->readingStoppedBy) [[unlikely]] {
+            changePoll(us_poll_events((us_poll_t *) this));
         }
+        return written;
+    }
+
+    /* What to return to uSockets after a read: it reads again after one that filled its buffer, whatever is polled for,
+     * unless it gets no socket back */
+    static us_socket_t *afterRead(us_socket_t *s, int length) {
+        bool isFull = length == LIBUS_RECV_BUFFER_LENGTH;
+        return isFull && !us_socket_is_closed(SSL, s) && ((AsyncSocket<SSL> *) s)->getAsyncSocketData()->readingStoppedBy ? nullptr : s;
+    }
+
+    /* For a context whose handler for data is set: over TLS, hands a long read to uSockets in two parts.
+     *
+     * uSockets decrypts a read into a buffer as long as the read can be. When that is full, as with what was left of the
+     * read before, it has the text handled with the rest not decrypted yet, and any write until then makes it forget the
+     * rest, which breaks the connection. The text of half a read never fills it. ssl_on_data takes each part as it
+     * takes a read: the context is that of the socket by then, which the first part may have upgraded, and one that the
+     * first part shut down has no data handled. The second part is handed over also when the first paused the socket.
+     *
+     * This stands on what uSockets does not promise: that ssl_on_data is all it calls with a read, that this has all the
+     * text handled before it returns, and that the loop reads no more when it gets no socket back. Were the function
+     * gone, a program would not link, and one that loads this as a library would end with its name at the first read.
+     * tests/tls.js and tests/flow.js of the bindings fail on the rest */
+    static void splitTlsReads([[maybe_unused]] us_socket_context_t *context) {
+#ifdef LIBUS_USE_OPENSSL
+        if constexpr (SSL) {
+            us_socket_context_on_data(0, context, [](us_socket_t *s, char *data, int length) {
+                int first = std::min<int>(length, LIBUS_RECV_BUFFER_LENGTH / 2);
+                s = (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data, first);
+                if (first != length && !us_socket_is_closed(SSL, s)) {
+                    s = (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data + first, length - first);
+                }
+                return afterRead(s, length);
+            });
+        }
+#endif
     }
 
 protected:
@@ -112,18 +166,6 @@ protected:
     /* Shutdown socket without any automatic drainage */
     void shutdown() {
         us_socket_shutdown(SSL, (us_socket_t *) this);
-    }
-
-    /* Experimental pause */
-    us_socket_t *pause() {
-        throttle_helper(1);
-        return (us_socket_t *) this;
-    }
-
-    /* Experimental resume */
-    us_socket_t *resume() {
-        throttle_helper(0);
-        return (us_socket_t *) this;
     }
 
     /* Immediately close socket */
@@ -285,7 +327,7 @@ protected:
         /* We are limited if we have a per-socket buffer */
         if (asyncSocketData->buffer.length()) {
             /* Write off as much as we can */
-            int written = us_socket_write(SSL, (us_socket_t *) this, asyncSocketData->buffer.data(), (int) asyncSocketData->buffer.length(), /*nextLength != 0 | */length);
+            int written = writeToSocket(asyncSocketData->buffer.data(), (int) asyncSocketData->buffer.length(), /*nextLength != 0 | */length);
 
             /* On failure return, otherwise continue down the function */
             if ((unsigned int) written < asyncSocketData->buffer.length()) {
@@ -333,7 +375,7 @@ protected:
                 }
             } else {
                 /* We are not corked */
-                int written = us_socket_write(SSL, (us_socket_t *) this, src, length, nextLength != 0);
+                int written = writeToSocket(src, length, nextLength != 0);
 
                 /* Did we fail? */
                 if (written < length) {

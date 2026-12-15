@@ -187,6 +187,11 @@ private:
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         httpResponseData->markDone();
 
+        /* Nobody resumes after the end: what is left of the body is read, and then the next request */
+        if (httpResponseData->isPaused()) {
+            Super::startReading(AsyncSocketData<SSL>::PAUSE);
+        }
+
         /* The requests that waited for it go on in the writable event, not inside of the call that ended the response */
         if (httpResponseData->held) {
             Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
@@ -412,6 +417,8 @@ private:
             /* uSockets goes on polling for writable only after a write that failed, and knows nothing of sendfile.
              * This write always fails, and sends nothing: it has no source. It goes past TLS, to the socket itself */
             us_socket_write(0, (us_socket_t *) this, nullptr, 1, 0);
+            /* It polls for readable as well: not while reading is stopped */
+            Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
         }
 
         /* HttpContext goes on from there */
@@ -589,19 +596,26 @@ public:
     using Super::getRemotePort;
     using Super::getNativeHandle;
 
-    /* Throttle reads and writes */
+    /* Read no more of the request until resume() or the end of the response: the client is held back by TCP. The
+     * response is sent as ever. What was read already still comes to onData: the rest of one read, and one read more
+     * when called from onWritable. The client has no timeout then, but for a response it does not take */
     HttpResponse *pause() {
-        Super::pause();
-        Super::timeout(0);
+        Super::stopReading(AsyncSocketData<SSL>::PAUSE);
+        if (!Super::isWaitingToWrite()) {
+            Super::timeout(0);
+        }
         return this;
     }
 
+    /* Read on. The client then has its timeout again to send a request, or more of a body that onData takes */
     HttpResponse *resume() {
-        Super::resume();
-        if (getHttpResponseData()->file) {
-            Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->isPaused()) {
+            Super::startReading(AsyncSocketData<SSL>::PAUSE);
+            if (hasResponded() || (httpResponseData->isStreamingBody() && httpResponseData->inStream)) {
+                Super::timeout(HTTP_TIMEOUT_S);
+            }
         }
-        Super::timeout(HTTP_TIMEOUT_S);
         return this;
     }
 
