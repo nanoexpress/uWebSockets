@@ -332,5 +332,19 @@ int main() {
         require(parsed.accepted() && parsed.url == "*", "OPTIONS * cut at " + std::to_string(at));
     }
 
+    /* The framing of a request is checked before its handler is called: a proxy in front may frame it otherwise
+     * (RFC 9112 6.1, 6.3; RFC 9110 8.6) */
+    for (std::string framing : {"Content-Length: 5a", "Content-Length: +5", "Content-Length: 5,5", "Content-Length: -5", "Content-Length: ",
+                                "Content-Length: 5\r\nContent-Length: 6", "Transfer-Encoding: xchunked", "Transfer-Encoding: chunked, chunked",
+                                "Transfer-Encoding: chunked, identity", "Transfer-Encoding: identity", "Transfer-Encoding: ,", "Transfer-Encoding: chunked,",
+                                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "X: a\rb"}) {
+        Parsed parsed = parse({"POST / HTTP/1.1\r\nHost: a\r\n" + framing + "\r\n\r\n5\r\nhello\r\n0\r\n\r\n"});
+        require(parsed.returned == uWS::FULLPTR && !parsed.requests, framing);
+    }
+    for (std::string framing : {"Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello", "Transfer-Encoding: gzip, ,\tChunked \r\n\r\n5\r\nhello\r\n0\r\n\r\n"}) {
+        Parsed parsed = parse({"POST / HTTP/1.1\r\nHost: a\r\n" + framing + "GET / HTTP/1.1\r\nHost: a\r\n\r\n"});
+        require(parsed.accepted() && parsed.requests == 2 && parsed.ends == 2, framing);
+    }
+
     std::cout << "ALL PARSER CASES DONE" << std::endl;
 }

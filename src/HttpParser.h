@@ -321,6 +321,30 @@ private:
         return unsignedIntegerValue;
     }
     
+    /* Whether the codings end with chunked, which comes once and with nothing behind it (RFC 9112 6.1, 6.3). Their
+     * names are case-insensitive */
+    static bool endsInChunked(std::string_view codings) {
+        bool chunked = false;
+        for (size_t from = 0; from <= codings.length(); ) {
+            size_t comma = codings.find(',', from);
+            std::string_view coding = codings.substr(from, comma - from);
+            from = comma == std::string_view::npos ? codings.length() + 1 : comma + 1;
+            if (chunked) {
+                return false;
+            }
+            while (coding.length() && (coding.front() == ' ' || coding.front() == '\t')) {
+                coding.remove_prefix(1);
+            }
+            while (coding.length() && (coding.back() == ' ' || coding.back() == '\t')) {
+                coding.remove_suffix(1);
+            }
+            chunked = coding.length() == 7 && std::equal(coding.begin(), coding.end(), "chunked", [](char a, char b) {
+                return (a | 32) == b;
+            });
+        }
+        return chunked;
+    }
+
     static inline uint64_t hasLess(uint64_t x, uint64_t n) {
         return (((x)-~0ULL/255*(n))&~(x)&~0ULL/255*128);
     }
@@ -667,7 +691,10 @@ private:
                     }
                 }
             } else {
-                /* We are either out of search space or this is a malformed request */
+                /* We are either out of search space or this is a malformed request: a CR alone (RFC 9112 2.2) */
+                if (postPaddedBuffer + 1 < end) {
+                    err = HTTP_ERROR_400_BAD_REQUEST;
+                }
                 return 0;
             }
         }
@@ -755,12 +782,20 @@ private:
                     }
                     break;
                 case 14:
-                    if (!contentLengthString.data() && !memcmp(h->key.data(), "content-length", 14)) {
+                    if (!memcmp(h->key.data(), "content-length", 14)) {
+                        /* Another one must say the same (RFC 9110 8.6) */
+                        if (contentLengthString.data() && contentLengthString != h->value) [[unlikely]] {
+                            return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                        }
                         contentLengthString = h->value;
                     }
                     break;
                 case 17:
-                    if (!transferEncodingString.data() && !memcmp(h->key.data(), "transfer-encoding", 17)) {
+                    if (!memcmp(h->key.data(), "transfer-encoding", 17)) {
+                        /* Another one would add its codings to those of the first */
+                        if (transferEncodingString.data()) [[unlikely]] {
+                            return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                        }
                         transferEncodingString = h->value;
                     }
                     break;
@@ -783,6 +818,25 @@ private:
                 /* We could be smart and set an error in the context along with this, to indicate what 
                  * http error response we might want to return */
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+            }
+
+            /* The framing is checked before the request is handled: no handler is to see a request that ends elsewhere
+             * for a proxy in front of us */
+            uint64_t contentLength = 0;
+            if (transferEncodingString.data() != nullptr) {
+                /* RFC 9112 6.3
+                 * If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the
+                 * final encoding, the message body length cannot be determined reliably; the server MUST respond with the
+                 * 400 (Bad Request) status code and then close the connection. */
+                if (!endsInChunked(transferEncodingString)) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+            } else if (contentLengthString.data() != nullptr) {
+                /* The top bits of remainingStreamingBytes are the chunked state, a larger value would be parsed as chunked */
+                contentLength = toUnsignedInteger(contentLengthString);
+                if (contentLength > STATE_SIZE_MASK || contentLengthString.length() == 0) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
             }
 
             /* Parse query */
@@ -823,45 +877,13 @@ private:
              * the Transfer-Encoding overrides the Content-Length. */
             if (transferEncodingString.data() != nullptr) {
 
-                /* Transfer-coding names are case-insensitive (RFC 9112 7), so lowercase the value */
-                for (unsigned int i = 0; i < transferEncodingString.length(); i++) {
-                    char &c = ((char *) transferEncodingString.data())[i];
-                    if (c >= 'A' && c <= 'Z') {
-                        c |= 32;
-                    }
-                }
-
-                /* The app can support any framing including gzip, deflate, but it always needs to end with chunked */
-                if (transferEncodingString.length() < 7 || transferEncodingString.substr(transferEncodingString.length() - 7) != "chunked") {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-
                 /* If a proxy sent us the transfer-encoding header that 100% means it must be chunked or else the proxy is
                  * not RFC 9112 compliant. Therefore it is always better to assume this is the case, since that entirely eliminates 
                  * all forms of transfer-encoding obfuscation tricks. We just rely on the header. */
 
-                /* RFC 9112 6.3
-                 * If a Transfer-Encoding header field is present in a request and the chunked transfer coding is not the
-                 * final encoding, the message body length cannot be determined reliably; the server MUST respond with the
-                 * 400 (Bad Request) status code and then close the connection. */
-
-                /* In this case we fail later by having the wrong interpretation (assuming chunked).
-                 * This could be made stricter but makes no difference either way, unless forwarding the identical message as a proxy. */
-
                 remainingStreamingBytes = STATE_IS_CHUNKED;
-            } else if (contentLengthString.data() != nullptr) {
-
-                /* Content-Length must be the same */
-                if (!req->areIdentical("content-length", contentLengthString)) {
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
-                
-                /* The top bits of remainingStreamingBytes are the chunked state, a larger value would be parsed as chunked */
-                remainingStreamingBytes = toUnsignedInteger(contentLengthString);
-                if (remainingStreamingBytes > STATE_SIZE_MASK || contentLengthString.length() == 0) {
-                    /* Parser error */
-                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                }
+            } else {
+                remainingStreamingBytes = contentLength;
             }
 
             /* Consume minimally should break as early as possible, the body is not in this buffer */

@@ -41,6 +41,9 @@ namespace uWS {
     constexpr uint64_t STATE_EXTENSION_QUOTED       = 1ull << (sizeof(uint64_t) * 8 - 6);
     constexpr uint64_t STATE_EXTENSION_EXPECTS_LF   = 1ull << (sizeof(uint64_t) * 8 - 7);
     constexpr uint64_t STATE_EXTENSION_IN_NAME      = 1ull << (sizeof(uint64_t) * 8 - 8);
+
+    /* Outside of an extension, the bit of its quotes tells that the size has a digit */
+    constexpr uint64_t STATE_HAS_DIGIT = STATE_EXTENSION_QUOTED;
     
     constexpr uint64_t STATE_SIZE_MASK = ~(0xFFull << (sizeof(uint64_t) * 8 - 8));
     constexpr uint64_t STATE_IS_ERROR = ~0ull;
@@ -85,28 +88,27 @@ namespace uWS {
             unsigned char c = (unsigned char)data.data()[0];
 
             if (!(state & STATE_EXTENSION_MODE)) {
+                /* A size has a digit, and its line ends with CRLF alone (RFC 9112 7.1) */
                 if (c == ';') { 
-                    if (!hasChunkSize(state) && (state & STATE_SIZE_MASK) == 0 && !(state & STATE_IS_CHUNKED)) {
+                    if (!(state & STATE_HAS_DIGIT)) {
                         state = STATE_IS_ERROR;
                         return;
                     }
+                    state &= ~STATE_HAS_DIGIT;
                     state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME;
                     data.remove_prefix(1);
                     continue;
                 }
 
                 if (c == '\r') {
+                    if (!(state & STATE_HAS_DIGIT)) {
+                        state = STATE_IS_ERROR;
+                        return;
+                    }
+                    state &= ~STATE_HAS_DIGIT;
                     state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_LF;
                     data.remove_prefix(1);
                     continue;
-                }
-
-                if (c == '\n') {
-                    data.remove_prefix(1);
-                    state += 2; 
-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
-                    return;
                 }
 
                 unsigned int number = 0;
@@ -125,7 +127,7 @@ namespace uWS {
 
                 uint64_t bits = state & STATE_IS_CHUNKED;
                 state = (state & STATE_SIZE_MASK) * 16ull + number;
-                state |= bits;
+                state |= bits | STATE_HAS_DIGIT;
                 data.remove_prefix(1);
             } else {
                 if (state & STATE_EXTENSION_EXPECTS_LF) {
@@ -140,7 +142,7 @@ namespace uWS {
                     return;
                 }
 
-                if (c == 0x00 || (c < 0x20 && c != '\r' && c != '\n' && c != '\t')) {
+                if (c < 0x20 && c != '\r' && c != '\t') {
                     state = STATE_IS_ERROR;
                     return;
                 }
@@ -177,16 +179,6 @@ namespace uWS {
                 }
 
                 data.remove_prefix(1);
-                if (c == '\n' && !(state & STATE_EXTENSION_QUOTED)) {
-                    if (state & STATE_EXTENSION_EXPECTS_NAME) {
-                        state = STATE_IS_ERROR;
-                        return;
-                    }
-                    state += 2; 
-                    state |= STATE_HAS_SIZE | STATE_IS_CHUNKED;
-                    state &= ~(STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME | STATE_EXTENSION_IN_NAME | STATE_EXTENSION_QUOTED | STATE_EXTENSION_EXPECTS_LF);
-                    return;
-                }
             }
         }
     }
@@ -194,17 +186,22 @@ namespace uWS {
     static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
         while (data.length()) {
             
-            // Standard-compliant Trailer parsing state machine
+            // Trailer fields are field lines as in the head (RFC 9112 7.1.2): a name of token characters, a colon,
+            // a value without control characters but tab, CRLF
             if (state & STATE_TRAILER_MODE) {
                 while (data.length()) {
-                    char c = data.data()[0];
+                    unsigned char c = (unsigned char) data.data()[0];
                     data.remove_prefix(1);
 
                     if (chunkSize(state) == 0) {
-                        // Start of line: \r means final empty line, else it's a trailer header
+                        // Start of line: \r means final empty line, else it's the name of a trailer field
                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 1;
-                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
-                        else state = (state & ~STATE_SIZE_MASK) | 2;
+                        else if (isValidTokenChar(c)) state = (state & ~STATE_SIZE_MASK) | 4;
+                        else { state = STATE_IS_ERROR; return std::nullopt; }
+                    } else if (chunkSize(state) == 4) {
+                        // Inside the name, up to the colon
+                        if (c == ':') state = (state & ~STATE_SIZE_MASK) | 2;
+                        else if (!isValidTokenChar(c)) { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 1) {
                         // Expecting \n of final empty line
                         if (c == '\n') {
@@ -214,13 +211,13 @@ namespace uWS {
                         state = STATE_IS_ERROR;
                         return std::nullopt;
                     } else if (chunkSize(state) == 2) {
-                        // Inside trailer header, wait for \r
+                        // Inside the value, wait for \r
                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 3;
-                        else if (c == '\n') { state = STATE_IS_ERROR; return std::nullopt; }
+                        else if (c < 0x20 && c != '\t') { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 3) {
-                        // Expecting \n to terminate the header line
+                        // Expecting \n to terminate the field line
                         if (c == '\n') state = (state & ~STATE_SIZE_MASK) | 0;
-                        else if (c != '\r') state = (state & ~STATE_SIZE_MASK) | 2;
+                        else { state = STATE_IS_ERROR; return std::nullopt; }
                     }
                 }
                 return std::nullopt;
