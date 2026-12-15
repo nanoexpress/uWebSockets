@@ -13,9 +13,10 @@ namespace uWS {
             /* This conversion should not be needed */
             us_quic_socket_context_options_t h3options = {};
 
-            h3options.key_file_name = strdup(options.key_file_name);
-            h3options.cert_file_name = strdup(options.cert_file_name);
-            h3options.passphrase = strdup(options.passphrase);
+            /* An option that is not given stays null */
+            h3options.key_file_name = options.key_file_name ? strdup(options.key_file_name) : nullptr;
+            h3options.cert_file_name = options.cert_file_name ? strdup(options.cert_file_name) : nullptr;
+            h3options.passphrase = options.passphrase ? strdup(options.passphrase) : nullptr;
 
             /* Create the http3 context */
             http3Context = Http3Context::create((us_loop_t *)Loop::get(), h3options);
