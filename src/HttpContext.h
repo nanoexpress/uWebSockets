@@ -212,6 +212,10 @@ private:
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
 
+                if (httpRequest->getCaseSensitiveMethod() == "HEAD") {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_WITHOUT_BODY;
+                }
+
                 /* Mark this response as connectionClose if connection: close, or if ancient without connection: keep-alive.
                  * Whoever forwarded an ancient message with a transfer-encoding may not have known of it, so that what
                  * follows may not be a request of the client: the connection is closed after it (RFC 9112 6.1) */

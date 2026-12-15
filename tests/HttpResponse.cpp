@@ -413,6 +413,12 @@ int main() {
         uWS::Loop::get()->defer([res, query = std::string(req->getQuery())]() {
             res->end(query);
         });
+    }).get("/te", [](auto *res, auto * /*req*/) {
+        res->writeHeader("Transfer-Encoding", "chunked");
+        res->end("hello");
+    }).get("/no-content", [](auto *res, auto * /*req*/) {
+        res->writeStatus("204 No Content");
+        res->end("ignored");
     }).listen(0, [&](us_listen_socket_t *listenSocket) {
         if (!listenSocket) {
             std::cerr << "Failed to listen" << std::endl;
@@ -469,6 +475,12 @@ int main() {
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 5\r\n\r\nhello", false);
         expectExchange(port, "GET /write-end HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nuWebSockets: 20\r\nConnection: close\r\n\r\nfoo", true);
+
+        /* Framing: no body to HEAD and in a 204, the Transfer-Encoding of the app alone */
+        expectExchange(port, "HEAD /text HTTP/1.1\r\nHost: a\r\n\r\nGET /no-content HTTP/1.1\r\nHost: a\r\n\r\nGET /te HTTP/1.1\r\nHost: a\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\n"
+            "HTTP/1.1 204 No Content\r\nuWebSockets: 20\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nuWebSockets: 20\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false);
 
         loop->defer([&app]() {
             app.close();
