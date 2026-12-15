@@ -82,8 +82,9 @@ struct AsyncSocketData {
     int remoteAddressLength = 0;
 #endif
 
-    /* Which of these stopped the reading of this socket, see AsyncSocket::stopReading */
-    enum { PAUSE = 1, HELD_REQUESTS = 2 };
+    /* Which of these stopped the reading of this socket, see AsyncSocket::stopReading. ENDED is for a raw socket: the other
+     * side has ended what it sends */
+    enum { PAUSE = 1, HELD_REQUESTS = 2, ENDED = 4 };
     int readingStoppedBy = 0;
 
     /* Whether the application holds the other side back */

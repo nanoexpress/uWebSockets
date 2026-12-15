@@ -567,7 +567,7 @@ public:
 
         /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
         HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
-        if (httpContextData->isParsingHttp) {
+        if (httpContextData->parsedSocket == this) {
             /* We need to tell the Http parser that we changed socket */
             httpContextData->upgradedWebSocket = webSocket;
         }
@@ -585,6 +585,37 @@ public:
         if (webSocketContextData->openHandler) {
             webSocketContextData->openHandler(webSocket);
         }
+    }
+
+    /* Takes the connection out of HTTP: from here on it is a RawSocket with the behavior of App::raw and this user data,
+     * and this response is gone. Its open handler is called with what the client sent behind the request: once the
+     * request handler returned, or right away when that was earlier. Returns false, and does nothing, when a part of the
+     * response is written already, the connection is closed or App::raw was not called */
+    bool upgradeRaw(void *userData) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
+        if (!httpContextData->rawSocketContext || us_socket_is_closed(SSL, (us_socket_t *) this)
+            || httpResponseData->state & (HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            return false;
+        }
+        bool isParsed = httpContextData->parsedSocket == this;
+
+        /* The responses before this one */
+        Super::uncork();
+
+        AsyncSocketData<SSL> asyncSocketData(std::move((AsyncSocketData<SSL> &) *httpResponseData));
+        std::unique_ptr<BackPressure> held = std::move(httpResponseData->held);
+        httpResponseData->~HttpResponseData<SSL>();
+
+        RawSocket<SSL> *rawSocket = httpContextData->rawSocketContext->adopt((us_socket_t *) this, std::move(asyncSocketData), userData);
+        /* A pause was one of the request */
+        rawSocket->AsyncSocket<SSL>::startReading(AsyncSocketData<SSL>::PAUSE | AsyncSocketData<SSL>::HELD_REQUESTS);
+        if (isParsed) {
+            httpContextData->upgradedWebSocket = rawSocket;
+        } else {
+            httpContextData->rawSocketContext->open(rawSocket, held ? std::string_view(held->data(), held->length()) : std::string_view());
+        }
+        return true;
     }
 
     /* Immediately terminate this Http response */

@@ -316,6 +316,14 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* Close the raw sockets, which close() leaves alone */
+    TemplatedApp &&closeRaw() {
+        if (RawSocketContext<SSL> *rawSocketContext = httpContext->getSocketContextData()->rawSocketContext) {
+            us_socket_context_close(SSL, rawSocketContext->getSocketContext());
+        }
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     template <typename UserData>
     TemplatedApp &&ws(std::string pattern, WebSocketBehavior<UserData> &&behavior) {
         /* Don't compile if alignment rules cannot be satisfied */
@@ -486,6 +494,14 @@ public:
                 req->setYield(true);
             }
         }, true);
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
+    /* What becomes of the connections HttpResponse::upgradeRaw takes out of HTTP. To be called once, before the first */
+    TemplatedApp &&raw(RawSocketBehavior<SSL> &&behavior) {
+        if (httpContext) {
+            httpContext->getSocketContextData()->rawSocketContext = RawSocketContext<SSL>::create((us_socket_context_t *) httpContext, std::move(behavior));
+        }
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 

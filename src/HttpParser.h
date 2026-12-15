@@ -170,6 +170,39 @@ public:
         didYield = yield;
     }
 
+    /* Whether this is in a comma separated list of tokens (RFC 9110 5.6.1), in any case. Give it in lower case */
+    static bool hasToken(std::string_view list, std::string_view token) {
+        while (list.length()) {
+            std::string_view item = list.substr(0, list.find(','));
+            list.remove_prefix(std::min(item.length() + 1, list.length()));
+            while (item.length() && (item.front() == ' ' || item.front() == '\t')) {
+                item.remove_prefix(1);
+            }
+            while (item.length() && (item.back() == ' ' || item.back() == '\t')) {
+                item.remove_suffix(1);
+            }
+            if (item.length() == token.length() && std::equal(item.begin(), item.end(), token.begin(), [](char a, char b) {
+                return a == b || (a >= 'A' && a <= 'Z' && (a | 32) == b);
+            })) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Whether the client asks for another protocol on this connection (RFC 9110 7.8) */
+    bool isUpgrade() {
+        if (!bf.mightHave("upgrade")) {
+            return false;
+        }
+        bool hasUpgrade = false, hasOption = false;
+        for (auto [key, value] : *this) {
+            hasUpgrade |= key == "upgrade" && value.length();
+            hasOption |= key == "connection" && hasToken(value, "upgrade");
+        }
+        return hasUpgrade && hasOption;
+    }
+
     bool areIdentical(std::string_view lowerCasedHeader, std::string_view expectedValue) {
         for (Header *h = headers; (++h)->key.length(); ) {
             if (h->key.length() == lowerCasedHeader.length() && !memcmp(h->key.data(), lowerCasedHeader.data(), lowerCasedHeader.length())) {
@@ -929,7 +962,7 @@ public:
         return fallback.length();
     }
 
-    /* Returns [0, user], or [0, what a handler returned in place of it], or [how much at the end of data was not parsed, pauseptr],
+    /* Returns [0, user], or [how much at the end of data was not parsed, what a handler returned in place of it or pauseptr],
      * or [error, fullptr] */
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
@@ -955,8 +988,11 @@ public:
 
             // break here on break
             std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<true>(head.data(), (unsigned int) head.length(), user, reserved, &req, requestHandler, dataHandler);
-            if (consumed.second != user && consumed.second != PAUSEPTR) {
+            if (consumed.second == FULLPTR) {
                 return consumed;
+            }
+            if (consumed.second != user && consumed.second != PAUSEPTR) {
+                return {length - (consumed.first - had), consumed.second};
             }
 
             if (consumed.first) {
@@ -985,11 +1021,11 @@ public:
         }
 
         std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<false>(data, length, user, reserved, &req, requestHandler, dataHandler);
-        if (consumed.second == PAUSEPTR) {
-            return {length - consumed.first, PAUSEPTR};
+        if (consumed.second == FULLPTR) {
+            return consumed;
         }
         if (consumed.second != user) {
-            return consumed;
+            return {length - consumed.first, consumed.second};
         }
 
         data += consumed.first;

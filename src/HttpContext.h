@@ -25,6 +25,7 @@
 #include "HttpResponseData.h"
 #include "AsyncSocket.h"
 #include "WebSocketData.h"
+#include "RawSocket.h"
 
 #include <string_view>
 #include <iostream>
@@ -70,25 +71,7 @@ private:
         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
     }
 
-    /* Whether this is in a comma separated list of tokens (RFC 9110 5.6.1), in any case. Give it in lower case */
-    static bool hasToken(std::string_view list, std::string_view token) {
-        while (list.length()) {
-            std::string_view item = list.substr(0, list.find(','));
-            list.remove_prefix(std::min(item.length() + 1, list.length()));
-            while (item.length() && (item.front() == ' ' || item.front() == '\t')) {
-                item.remove_prefix(1);
-            }
-            while (item.length() && (item.back() == ' ' || item.back() == '\t')) {
-                item.remove_suffix(1);
-            }
-            if (item.length() == token.length() && std::equal(item.begin(), item.end(), token.begin(), [](char a, char b) {
-                return a == b || (a >= 'A' && a <= 'Z' && (a | 32) == b);
-            })) {
-                return true;
-            }
-        }
-        return false;
-    }
+    static constexpr auto &hasToken = HttpRequest::hasToken;
 
     /* Stop reading the socket while it holds more than the head of a request: TCP then holds the client back */
     static void throttleHeld(us_socket_t *s) {
@@ -194,7 +177,7 @@ private:
             ((AsyncSocket<SSL> *) s)->cork();
 
             /* Mark that we are inside the parser now */
-            httpContextData->isParsingHttp = true;
+            httpContextData->parsedSocket = s;
 
             // clients need to know the cursor after http parse, not servers!
             // how far did we read then? we need to know to continue with websocket parsing data? or?
@@ -338,7 +321,7 @@ private:
             });
 
             /* Mark that we are no longer parsing Http */
-            httpContextData->isParsingHttp = false;
+            httpContextData->parsedSocket = nullptr;
 
             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
             if (returnedSocket == FULLPTR) {
@@ -390,6 +373,13 @@ private:
 
             /* If we upgraded, check here (differ between nullptr close and nullptr upgrade) */
             if (httpContextData->upgradedWebSocket) {
+                /* A raw socket is opened with what is behind its request */
+                if (httpContextData->rawSocketContext && us_socket_context(SSL, (us_socket_t *) httpContextData->upgradedWebSocket) == httpContextData->rawSocketContext->getSocketContext()) {
+                    auto *rawSocket = (RawSocket<SSL> *) httpContextData->upgradedWebSocket;
+                    httpContextData->upgradedWebSocket = nullptr;
+                    return {httpContextData->rawSocketContext->open(rawSocket, {data + length - err, err}), 0};
+                }
+
                 /* This path is only for upgraded websockets */
                 AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) httpContextData->upgradedWebSocket;
 
@@ -564,6 +554,9 @@ public:
     void free() {
         /* Destruct socket context data */
         HttpContextData<SSL> *httpContextData = getSocketContextData();
+        if (httpContextData->rawSocketContext) {
+            httpContextData->rawSocketContext->free();
+        }
         httpContextData->~HttpContextData<SSL>();
 
         /* Free the socket context in whole */
