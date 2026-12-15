@@ -676,46 +676,6 @@ private:
         return 0;
     }
 
-    /* Bytes not allowed in the host header value: below 33 and , @ / ? # */
-    struct InvalidHostTable {
-        unsigned char invalid[256];
-        constexpr InvalidHostTable() : invalid() {
-            for (int c = 0; c < 256; c++) {
-                invalid[c] = c < 33 || c == ',' || c == '@' || c == '/' || c == '?' || c == '#';
-            }
-        }
-    };
-
-    bool isInvalidHost(std::string_view host, char *end) {
-#ifdef UWS_HTTP_USE_SSE2
-        /* The value lies in the post padded buffer in front of end, so a chunk may read past the value */
-        while (host.length() && end - host.data() >= 8) {
-            __m128i chunk = _mm_loadu_si128((const __m128i *) host.data());
-            __m128i invalid = _mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(32)), chunk);
-            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(',')));
-            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('@')));
-            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('/')));
-            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('?')));
-            invalid = _mm_or_si128(invalid, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('#')));
-            unsigned int mask = (unsigned int) _mm_movemask_epi8(invalid);
-            if (host.length() <= 16) {
-                return mask & ((1u << host.length()) - 1);
-            }
-            if (mask) {
-                return true;
-            }
-            host.remove_prefix(16);
-        }
-#endif
-        static constexpr InvalidHostTable table;
-        /* Branch free: hosts are short and nearly always valid */
-        unsigned char invalid = 0;
-        for (char c : host) {
-            invalid |= table.invalid[(unsigned char) c];
-        }
-        return invalid;
-    }
-    
     /* Emits what is here of the body that remainingStreamingBytes stands for and moves data and length past it.
      * Returns what the data handler did, or fullptr for an invalid chunked encoding. The end is emitted once the
      * whole message is here, for a chunked one with its trailer section, so that the handler can return pauseptr there.
@@ -810,11 +770,6 @@ private:
 
             /* Break if no host header, which HTTP 1.0 may come without. An empty one is valid (RFC 9112 3.2) */
             if (!hostString.data() && !req->ancientHttp) {
-                return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-            }
-
-            /* Break if invalid host */
-            if (isInvalidHost(hostString, data + length)) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
