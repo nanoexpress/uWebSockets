@@ -441,9 +441,9 @@ public:
 
         httpContext->onHttp("GET", pattern, [webSocketContext, behavior = std::move(behavior)](auto *res, auto *req) mutable {
 
-            /* If we have this header set, it's a websocket */
+            /* If we have this header set, it's a websocket. HTTP 1.0 has no upgrade (RFC 9110 7.8) */
             std::string_view secWebSocketKey = req->getHeader("sec-websocket-key");
-            if (secWebSocketKey.length() == 24) {
+            if (secWebSocketKey.length() == 24 && !req->isAncient()) {
 
                 /* Emit upgrade handler */
                 if (behavior.upgrade) {
