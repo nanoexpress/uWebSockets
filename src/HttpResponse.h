@@ -451,6 +451,13 @@ public:
         /* Move any backpressure out of HttpResponse */
         BackPressure backpressure(std::move(((AsyncSocketData<SSL> *) getHttpResponseData())->buffer));
 
+#ifdef UWS_REMOTE_ADDRESS_USERSPACE
+        /* The remote address cached when the socket opened goes with it to the WebSocket */
+        char remoteAddress[sizeof(AsyncSocketData<SSL>::remoteAddress)];
+        int remoteAddressLength = ((AsyncSocketData<SSL> *) getHttpResponseData())->remoteAddressLength;
+        memcpy(remoteAddress, ((AsyncSocketData<SSL> *) getHttpResponseData())->remoteAddress, sizeof(remoteAddress));
+#endif
+
         /* Destroy HttpResponseData */
         getHttpResponseData()->~HttpResponseData();
 
@@ -468,6 +475,12 @@ public:
 
         /* Initialize websocket with any moved backpressure intact */
         webSocket->init(perMessageDeflate, compressOptions, std::move(backpressure));
+
+#ifdef UWS_REMOTE_ADDRESS_USERSPACE
+        AsyncSocketData<SSL> *webSocketData = (AsyncSocketData<SSL> *) us_socket_ext(SSL, (us_socket_t *) webSocket);
+        memcpy(webSocketData->remoteAddress, remoteAddress, sizeof(remoteAddress));
+        webSocketData->remoteAddressLength = remoteAddressLength;
+#endif
 
         /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
         HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
