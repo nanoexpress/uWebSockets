@@ -19,7 +19,7 @@ struct Parsed {
     void *returned = nullptr;
     unsigned int err = 0;
     bool ancient = false;
-    std::string url, last;
+    std::string url, fullUrl, query, last;
 
     bool accepted() {
         return returned == (void *) 13;
@@ -36,6 +36,8 @@ static Parsed parse(std::vector<std::string> reads, void *atEnd = nullptr) {
             parsed.requests++;
             parsed.ancient = req->isAncient();
             parsed.url = req->getUrl();
+            parsed.fullUrl = req->getFullUrl();
+            parsed.query = req->getQuery();
             parsed.last = req->getHeader("last");
             return s;
         }, [&parsed, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
@@ -302,6 +304,32 @@ int main() {
     }
     for (int count = 90; count < 110; count++) {
         require(parse({lines(count)}).last == "yes", "the last of " + std::to_string(count) + " field lines");
+    }
+
+    /* An absolute URL is routed by its path, / when it has none (RFC 9112 3.2.2, RFC 9110 4.2.3), in any pieces;
+     * getFullUrl() has all of it. OPTIONS * too, and an empty Host is valid (RFC 9112 3.2) */
+    struct {
+        std::string target, url, query;
+    } absolute[] = {
+        {"http://example.com/path?x=1", "/path", "x=1"},
+        {"http://example.com", "/", ""},
+        {"http://example.com?x=1", "/", "x=1"},
+        {"HTTPS://u:p@example.com:8080/p/q", "/p/q", ""},
+    };
+    for (auto &a : absolute) {
+        std::string request = "GET " + a.target + " HTTP/1.1\r\nHost:\r\n\r\n";
+        for (size_t at = 1; at <= request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.accepted() && parsed.url == a.url && parsed.fullUrl == a.target && parsed.query == a.query, a.target + " cut at " + std::to_string(at));
+        }
+    }
+    for (std::string target : {"http://exa<mple.com/p", "http://a\\b/p", "http://a{b}/", "http://a|b"}) {
+        require(!parse({"GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n"}).accepted(), target);
+    }
+    std::string asterisk = "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n";
+    for (size_t at = 1; at <= asterisk.length(); at++) {
+        Parsed parsed = parse(cut(asterisk, at));
+        require(parsed.accepted() && parsed.url == "*", "OPTIONS * cut at " + std::to_string(at));
     }
 
     std::cout << "ALL PARSER CASES DONE" << std::endl;

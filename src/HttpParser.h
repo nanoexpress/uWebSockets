@@ -98,6 +98,7 @@ private:
     /* Where the empty key goes at the latest */
     Header *lastHeader = usualHeaders + USUAL_HEADERS_COUNT + 1;
     bool ancientHttp;
+    std::string_view path;
     unsigned int querySeparator;
     bool didYield;
     /* Where the body would begin and where what was received ends: getBody tells from these
@@ -189,10 +190,12 @@ public:
         return std::string_view(nullptr, 0);
     }
 
+    /* The path, which is what routes match */
     std::string_view getUrl() {
-        return std::string_view(headers->value.data(), querySeparator);
+        return path;
     }
 
+    /* The target as it came: path and query, or all of http://host/path?query */
     std::string_view getFullUrl() {
         return std::string_view(headers->value.data(), headers->value.length());
     }
@@ -444,16 +447,27 @@ private:
         }
     }
 
+    /* Whether a target that does not begin with / is in one of the other forms a server is sent (RFC 9112 3.2), or
+     * the beginning of one: * for OPTIONS, or an absolute URL, of which what is in front of :// is to be letters */
+    static bool isOtherTarget(std::string_view method, char *target, char *end) {
+        if (*target == '*') {
+            return method == "OPTIONS" && (target + 1 == end || target[1] == 32);
+        }
+        char *scheme = target;
+        while (((*target | 32) >= 'a') & ((*target | 32) <= 'z')) target++;
+        return target != scheme && !memcmp("://", target, (size_t) std::min<ptrdiff_t>(3, end - target));
+    }
+
     /* Puts method as key, target as value and returns non-null (or nullptr on error). */
     static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header) {
-        /* Scan until single SP, assume next is / (origin request), or * for OPTIONS (asterisk form) */
+        /* Scan until single SP, assume next is / (origin request) */
         char *start = data;
         /* This catches the post padded CR and fails */
         while (data[0] > 32) data++;
         if (&data[1] == end) [[unlikely]] {
             return nullptr;
         }
-        if (data[0] == 32 && (data[1] == '/' || (data[1] == '*' && data[2] == 32 && data - start == 7 && !memcmp(start, "OPTIONS", 7)))) [[likely]] {
+        if (data[0] == 32 && (data[1] == '/' || isOtherTarget({start, (size_t) (data - start)}, data + 1, end))) [[likely]] {
             header.key = {start, (size_t) (data - start)};
             data++;
             /* Scan for less than 33 (catches post padded CR and fails) or more than 126 (not ASCII, fails) */
@@ -794,8 +808,8 @@ private:
             }
             req->bf = lookupFilter;
 
-            /* Break if no host header or empty string. HTTP 1.0 may come without */
-            if (!hostString.length() && !(req->ancientHttp && !hostString.data())) {
+            /* Break if no host header, which HTTP 1.0 may come without. An empty one is valid (RFC 9112 3.2) */
+            if (!hostString.data() && !req->ancientHttp) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 
@@ -819,6 +833,20 @@ private:
             /* Parse query */
             const char *querySeparatorPtr = (const char *) memchr(req->headers->value.data(), '?', req->headers->value.length());
             req->querySeparator = (unsigned int) ((querySeparatorPtr ? querySeparatorPtr : req->headers->value.data() + req->headers->value.length()) - req->headers->value.data());
+
+            /* The path of an absolute URL is behind its host, which is left to the app, and / if empty (RFC 9110 4.2.3) */
+            req->path = req->headers->value.substr(0, req->querySeparator);
+            if (req->path.front() != '/' && req->path.front() != '*') [[unlikely]] {
+                size_t authority = req->path.find("://") + 3;
+                size_t start = req->path.find('/', authority);
+                /* What may be in the host, the port and a user (RFC 3986 3.2) */
+                for (char c : req->path.substr(authority, start - authority)) {
+                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) && std::string_view("-._~!$&'()*+,;=:@[]%").find(c) == std::string_view::npos) {
+                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                    }
+                }
+                req->path = start == std::string_view::npos ? std::string_view("/") : req->path.substr(start);
+            }
 
             /* If returned socket is not what we put in we need
              * to break here as we either have upgraded to
