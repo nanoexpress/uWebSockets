@@ -20,6 +20,8 @@
 
 /* This data belongs to the HttpResponse */
 
+#include <memory>
+
 #include "HttpParser.h"
 #include "AsyncSocketData.h"
 #include "ProxyParser.h"
@@ -41,6 +43,12 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
 
         /* We are done with this request */
         state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+    }
+
+    /* Whether another request can be handled: the last one is responded to and did not ask for the connection to
+     * be closed */
+    bool isReadyForRequest() {
+        return !(state & (HTTP_RESPONSE_PENDING | HTTP_CONNECTION_CLOSE));
     }
 
     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
@@ -113,6 +121,9 @@ private:
 
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
+
+    /* What came in behind a request that is not done, if anything did */
+    std::unique_ptr<BackPressure> held;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;

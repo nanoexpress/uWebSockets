@@ -237,6 +237,56 @@ static std::string decodeChunked(std::string_view body) {
     std::abort();
 }
 
+/* Sends the bytes as they are and returns what comes back until the server closes the connection, or sends nothing
+ * for half a second */
+static std::string exchange(int port, const std::string &bytes, bool &closed) {
+    int fd = (int) ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t) port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::connect(fd, (sockaddr *) &addr, sizeof(addr)) != 0 || ::send(fd, bytes.data(), bytes.size(), 0) != (ssize_t) bytes.size()) {
+        std::cerr << "exchange failed: " << std::strerror(errno) << std::endl;
+        std::abort();
+    }
+
+    timeval tv{};
+    tv.tv_usec = 500000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    std::string response;
+    char buf[8192];
+    ssize_t n;
+    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+        response.append(buf, (size_t) n);
+    }
+    closed = n == 0;
+    ::close(fd);
+    return response;
+}
+
+/* The heads, without Date, and the bodies of the responses */
+static void expectExchange(int port, const std::string &bytes, std::string_view expected, bool expectClosed) {
+    bool closed;
+    std::string response = exchange(port, bytes, closed);
+    for (size_t date; (date = response.find("Date: ")) != std::string::npos; ) {
+        response.erase(date, response.find("\r\n", date) + 2 - date);
+    }
+    if (response != expected || closed != expectClosed) {
+        std::cerr << "unexpected response to ";
+        dump(bytes);
+        std::cerr << "\nexpected: ";
+        dump(expected);
+        std::cerr << (expectClosed ? " closed" : " open") << "\nactual:   ";
+        dump(response);
+        std::cerr << (closed ? " closed" : " open") << std::endl;
+        std::abort();
+    }
+    std::cout << "OK ";
+    dump(bytes.substr(0, bytes.find("\r\n")));
+    std::cout << std::endl;
+}
+
 static void expectChunked(int port, const char *path, std::string_view expectedBody) {
     std::string response = request(port, path);
 
@@ -355,6 +405,14 @@ int main() {
             res->end();
         });
         backpressureWritten.store(true);
+    }).any("/text", [](auto *res, auto * /*req*/) {
+        res->end("hello");
+    }).get("/slow", [](auto *res, auto *req) {
+        /* Answered once the parser has gone on, as by a handler that waits for something */
+        res->onAborted([]() {});
+        uWS::Loop::get()->defer([res, query = std::string(req->getQuery())]() {
+            res->end(query);
+        });
     }).listen(0, [&](us_listen_socket_t *listenSocket) {
         if (!listenSocket) {
             std::cerr << "Failed to listen" << std::endl;
@@ -397,6 +455,12 @@ int main() {
             }
         }
         std::cout << "OK /backpressure (" << decoded.size() << " decoded bytes)" << std::endl;
+
+        /* Requests on a connection are answered one at a time, in order, also behind one that is answered later */
+        expectExchange(port, "GET /slow?a HTTP/1.1\r\nHost: a\r\n\r\nGET /text HTTP/1.1\r\nHost: a\r\n\r\nGET /slow?b HTTP/1.1\r\nHost: a\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 1\r\n\r\na"
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\nhello"
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 1\r\n\r\nb", false);
 
         loop->defer([&app]() {
             app.close();

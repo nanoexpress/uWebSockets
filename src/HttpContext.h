@@ -46,6 +46,11 @@ private:
     /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
     static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
 
+    /* Requests behind one that is not done are held. From MAX_FALLBACK_SIZE bytes of them on the socket is not read,
+     * but uSockets reads on after a read that filled its buffer and after a write that failed: past this many bytes
+     * the connection is closed */
+    static const unsigned int HTTP_MAX_HELD_BYTES = 16 * LIBUS_RECV_BUFFER_LENGTH;
+
     us_loop_t *getLoop() {
         return us_socket_context_loop(SSL, getSocketContext());
     }
@@ -64,6 +69,31 @@ private:
 
     static HttpContextData<SSL> *getSocketContextDataS(us_socket_t *s) {
         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
+    }
+
+    /* Stop reading the socket while it holds more than the head of a request: TCP then holds the client back */
+    static void throttleHeld(us_socket_t *s) {
+        HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+        if (httpResponseData->held && httpResponseData->held->length() >= MAX_FALLBACK_SIZE) {
+            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s) & AsyncSocket<SSL>::POLL_WRITABLE);
+        }
+    }
+
+    /* Keep what came in behind a request that is not done. Nothing is handled behind one that asked for the
+     * connection to be closed (RFC 9112 9.6) */
+    static us_socket_t *hold(us_socket_t *s, const char *data, size_t length) {
+        HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+            return s;
+        }
+        if (!httpResponseData->held) {
+            httpResponseData->held = std::make_unique<BackPressure>();
+        } else if (httpResponseData->held->length() + length > HTTP_MAX_HELD_BYTES) {
+            return us_socket_close(SSL, s, 0, nullptr);
+        }
+        httpResponseData->held->append(data, length);
+        throttleHeld(s);
+        return s;
     }
 
     /* Init the HttpContext by registering libusockets event handlers */
@@ -121,8 +151,9 @@ private:
             return s;
         });
 
-        /* Handle HTTP data streams */
-        us_socket_context_on_data(SSL, getSocketContext(), [](us_socket_t *s, char *data, int length) {
+        /* Parse what came in and handle the requests in it. Returns the socket, which an upgrade replaces, and how much
+         * at the end of data was not parsed because it waits for the request in front of it */
+        static constexpr auto handleData = [](us_socket_t *s, char *data, int length) -> std::pair<us_socket_t *, unsigned int> {
 
             // total overhead is about 210k down to 180k
             // ~210k req/sec is the original perf with write in data
@@ -132,17 +163,7 @@ private:
 
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
 
-            /* Do not accept any data while in shutdown state */
-            if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
-                return s;
-            }
-
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
-
-            /* No request is handled after the one that asked for the connection to be closed (RFC 9112 9.6) */
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) && !httpResponseData->isStreamingBody()) {
-                return s;
-            }
 
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
@@ -167,14 +188,6 @@ private:
                 /* Reset httpResponse */
                 HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, (us_socket_t *) s);
                 httpResponseData->offset = 0;
-
-                /* Are we not ready for another request yet? Terminate the connection.
-                 * Important for denying async pipelining until, if ever, we want to suppot it.
-                 * Otherwise requests can get mixed up on the same connection. We still support sync pipelining. */
-                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
-                    us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
-                    return nullptr;
-                }
 
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
@@ -278,8 +291,8 @@ private:
                     }
                 }
 
-                /* What follows the last request of a connection is not parsed */
-                if (maxRemainingBodyLength == 0 && (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE)) {
+                /* That was the end of the request. Requests are handled one at a time: the next one waits for this one */
+                if (maxRemainingBodyLength == 0 && !httpResponseData->isReadyForRequest()) {
                     return PAUSEPTR;
                 }
                 return user;
@@ -290,8 +303,13 @@ private:
 
             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
             if (returnedSocket == FULLPTR) {
-                /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
-                us_socket_write(SSL, s, httpErrorResponses[err].data(), (int) httpErrorResponses[err].length(), false);
+                /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not.
+                 * They go behind the corked responses to the requests in front, and not into one that has begun. */
+                int begun = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_STATUS_CALLED;
+                if ((httpResponseData->state & begun) != begun) {
+                    ((AsyncSocket<SSL> *) s)->write(httpErrorResponses[err].data(), (int) httpErrorResponses[err].length());
+                }
+                ((AsyncSocket<SSL> *) s)->uncork();
                 us_socket_shutdown(SSL, s);
                 /* Close any socket on HTTP errors */
                 us_socket_close(SSL, s, 0, nullptr);
@@ -299,8 +317,9 @@ private:
                 returnedSocket = nullptr;
             }
 
-            /* The bytes behind the last request of a connection are dropped */
+            unsigned int left = 0;
             if (returnedSocket == PAUSEPTR) {
+                left = err;
                 returnedSocket = s;
             }
 
@@ -316,6 +335,7 @@ private:
 
                 /* We need to check if we should close this socket here now */
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+                    left = 0;
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
                             ((AsyncSocket<SSL> *) s)->shutdown();
@@ -326,7 +346,7 @@ private:
                     }
                 }
 
-                return (us_socket_t *) returnedSocket;
+                return {(us_socket_t *) returnedSocket, left};
             }
 
             /* If we upgraded, check here (differ between nullptr close and nullptr upgrade) */
@@ -350,14 +370,59 @@ private:
                 httpContextData->upgradedWebSocket = nullptr;
 
                 /* Return the new upgraded websocket */
-                return (us_socket_t *) asyncSocket;
+                return {(us_socket_t *) asyncSocket, 0};
             }
 
             /* It is okay to uncork a closed socket and we need to */
             ((AsyncSocket<SSL> *) s)->uncork();
 
             /* We cannot return nullptr to the underlying stack in any case */
-            return s;
+            return {s, 0};
+        };
+
+        /* Go on with the requests that were held behind one that now is done */
+        static constexpr auto handleHeld = [](us_socket_t *s) -> us_socket_t * {
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            if (us_socket_is_closed(SSL, s) || !httpResponseData->held) {
+                return s;
+            }
+            if (!httpResponseData->isReadyForRequest()) {
+                /* Not done yet, and a write that failed has the socket read again */
+                throttleHeld(s);
+                return s;
+            }
+
+            /* A handler may close the socket, which frees what it has, while its request still points in here */
+            std::unique_ptr<BackPressure> held = std::move(httpResponseData->held);
+            unsigned int length = (unsigned int) held->length();
+            held->resize(length + MINIMUM_HTTP_POST_PADDING);
+            auto [returnedSocket, left] = handleData(s, (char *) held->data(), (int) length);
+            if (left) {
+                held->resize(length);
+                held->erase(length - left);
+                httpResponseData->held = std::move(held);
+                throttleHeld(s);
+            }
+            return returnedSocket;
+        };
+
+        /* Handle HTTP data streams */
+        us_socket_context_on_data(SSL, getSocketContext(), [](us_socket_t *s, char *data, int length) {
+
+            /* Do not accept any data while in shutdown state */
+            if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
+                return s;
+            }
+
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+
+            /* Does this belong to requests that have to wait? */
+            if (!httpResponseData->isStreamingBody() && (httpResponseData->held || !httpResponseData->isReadyForRequest())) {
+                return hold(s, data, (size_t) length);
+            }
+
+            auto [returnedSocket, left] = handleData(s, data, length);
+            return left ? hold(returnedSocket, data + length - left, left) : returnedSocket;
         });
 
         /* Handle HTTP write out (note: SSL_read may trigger this spuriously, the app need to handle spurious calls) */
@@ -383,7 +448,7 @@ private:
 
                 /* We don't want to fall through since we don't want to mess with timeout.
                  * It makes little sense to drain any backpressure when the user has registered onWritable. */
-                return s;
+                return handleHeld(s);
             }
 
             /* Drain any socket buffer, this might empty our backpressure and thus finish the request */
@@ -404,7 +469,7 @@ private:
             /* Expect another writable event, or another request within the timeout */
             asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
 
-            return s;
+            return handleHeld(s);
         });
 
         /* Handle FIN, HTTP does not support half-closed sockets, so simply close */

@@ -53,6 +53,19 @@ struct AsyncSocket {
     template <bool> friend struct HttpResponse;
 
 private:
+    /* The events a poll can be changed to. uSockets has names for them, but only in its internal headers */
+    static const int POLL_READABLE = 1;
+#ifdef LIBUS_USE_EPOLL
+    static const int POLL_WRITABLE = 4;
+#else
+    static const int POLL_WRITABLE = 2;
+#endif
+
+    /* Poll for these events from now on */
+    void changePoll(int events) {
+        us_poll_change((us_poll_t *) this, us_socket_context_loop(SSL, us_socket_context(SSL, (us_socket_t *) this)), events);
+    }
+
     /* Helper, do not use directly (todo: move to uSockets or de-crazify) */
     void throttle_helper(int toggle) {
         /* These should be exposed by uSockets */
