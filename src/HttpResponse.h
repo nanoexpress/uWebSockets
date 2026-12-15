@@ -47,6 +47,8 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    /* Goes on with a file when the socket is writable */
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
@@ -266,6 +268,10 @@ private:
             /* Once the head is out, the total is the Content-Length it announced, and nothing goes beyond it */
             bool headWritten = httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED;
             if (headWritten) {
+                /* A file that is being sent is all of the body */
+                if (httpResponseData->file) {
+                    return true;
+                }
                 totalSize = httpResponseData->contentLength;
                 data = data.substr(0, std::min<uintmax_t>(data.length(), totalSize > httpResponseData->offset ? totalSize - httpResponseData->offset : 0));
             }
@@ -365,6 +371,60 @@ private:
 
             return success;
         }
+    }
+
+    /* Have the socket take more of the file. Called by sendFile and then whenever the socket is writable */
+    void sendMoreOfFile() {
+#ifdef UWS_HAS_SENDFILE
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        FileTransfer *file = httpResponseData->file.get();
+
+        /* What is buffered goes ahead of the file. When the socket has no room for it, the write polls for writable */
+        if (!Super::write(nullptr, 0, true).second) {
+            ptrdiff_t sent;
+            if constexpr (SSL) {
+                char bytes[FileTransfer::MAX_AT_ONCE_TLS];
+                sent = file->read(bytes, sizeof(bytes));
+                if (sent > 0) {
+                    Super::write(bytes, (int) sent);
+                }
+            } else {
+                sent = file->send((int) (intptr_t) Super::getNativeHandle());
+            }
+            if (sent > 0) {
+                httpResponseData->offset += (uintmax_t) sent;
+            }
+
+            if (!file->left && !Super::getBufferedAmount()) {
+                std::unique_ptr<FileTransfer> finished = std::move(httpResponseData->file);
+                httpResponseData->offset = httpResponseData->contentLength;
+                internalEnd({nullptr, 0}, 0, true);
+                endFile(std::move(finished), true);
+                return;
+            }
+
+            /* The file was cut short or cannot be read, so that the length announced cannot be met, or the client left */
+            if (!sent || (sent < 0 && errno != EAGAIN && errno != EINTR)) {
+                Super::close();
+                return;
+            }
+
+            /* uSockets goes on polling for writable only after a write that failed, and knows nothing of sendfile.
+             * This write always fails, and sends nothing: it has no source. It goes past TLS, to the socket itself */
+            us_socket_write(0, (us_socket_t *) this, nullptr, 1, 0);
+        }
+
+        /* HttpContext goes on from there */
+        file->stalledTicks = 0;
+        Super::timeout(LIBUS_TIMEOUT_GRANULARITY);
+#endif
+    }
+
+    /* The descriptor is closed by the time onEnd is called */
+    static void endFile(std::unique_ptr<FileTransfer> file, bool sent) {
+        MoveOnlyFunction<void(bool)> onEnd = std::move(file->onEnd);
+        file.reset();
+        onEnd(sent);
     }
 
 public:
@@ -538,6 +598,9 @@ public:
 
     HttpResponse *resume() {
         Super::resume();
+        if (getHttpResponseData()->file) {
+            Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
+        }
         Super::timeout(HTTP_TIMEOUT_S);
         return this;
     }
@@ -545,9 +608,10 @@ public:
     /* Note: Headers are not checked in regards to timeout.
      * We only check when you actively push data or end the request */
 
-    /* Write 100 Continue, can be done any amount of times. An HTTP 1.0 client is not sent any 1xx (RFC 9110 15.2) */
+    /* Write 100 Continue, can be done any amount of times. An HTTP 1.0 client is not sent any 1xx (RFC 9110 15.2),
+     * and nothing but the body follows a head that says its length */
     HttpResponse *writeContinue() {
-        if (!(getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_ANCIENT)) {
+        if (!(getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_ANCIENT | HttpResponseData<SSL>::HTTP_END_CALLED))) {
             Super::write("HTTP/1.1 100 Continue\r\n\r\n", 25);
         }
         return this;
@@ -666,6 +730,11 @@ public:
         /* Write status if not already done */
         writeStatus(HTTP_200_OK);
 
+        /* After a first tryEnd, or sendFile, the body has begun */
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_END_CALLED) {
+            return;
+        }
+
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) {
             /* Nothing goes out before the end, which does not know the length then */
             getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN;
@@ -712,6 +781,47 @@ public:
         return {ok, hasResponded()};
     }
 
+    /* Whether sendFile can end this response: where the system has sendfile(2), and while neither a body nor a
+     * Transfer-Encoding is written */
+    bool canSendFile() {
+#ifdef UWS_HAS_SENDFILE
+        return !(getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED | HttpResponseData<SSL>::HTTP_CODING_WRITTEN));
+#else
+        return false;
+#endif
+    }
+
+    /* End the response with length bytes of an open file, from offset on, which the kernel sends without them passing
+     * through this process (with TLS they are read and encrypted here). Only if canSendFile says so. Takes the
+     * descriptor over, and calls onEnd once, which may be before this returns: with true when the kernel has all of it,
+     * or with false when the connection closed before, as it does when the file turns out to be shorter. Until then the
+     * response is pending, and nothing else can be written. Reading the file blocks the event loop while it is not in
+     * the page cache */
+    void sendFile(int fd, uintmax_t offset, uintmax_t length, MoveOnlyFunction<void(bool)> &&onEnd) {
+        auto file = std::make_unique<FileTransfer>(fd, offset, length, std::move(onEnd));
+
+        cork([this, &file]() {
+            /* Writes the head. A response without a body is complete with it */
+            if (tryEnd({nullptr, 0}, file->left).second) {
+                return;
+            }
+            getHttpResponseData()->file = std::move(file);
+
+            /* Send the head now, in one packet with the beginning of the file */
+            if (Super::isCorked()) {
+                LoopData *loopData = Super::getLoopData();
+                Super::uncorkWithoutSending();
+                Super::write(loopData->corkBuffer, (int) loopData->corkOffset, false, 1);
+                loopData->corkOffset = 0;
+            }
+            sendMoreOfFile();
+        });
+
+        if (file) {
+            endFile(std::move(file), true);
+        }
+    }
+
     /* Write parts of the response in chunking fashion. Starts timeout if failed. */
     bool write(std::string_view data) {
         writeStatus(HTTP_200_OK);
@@ -730,6 +840,10 @@ public:
         /* After a first tryEnd the body has the length its head announced: a write is more of it */
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
         if (httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED) {
+            /* But for a file, which is all of the body */
+            if (httpResponseData->file) {
+                return true;
+            }
             data = data.substr(0, std::min<uintmax_t>(data.length(), httpResponseData->contentLength > httpResponseData->offset ? httpResponseData->contentLength - httpResponseData->offset : 0));
             httpResponseData->offset += data.length();
             return !data.length() || !Super::write(data.data(), (int) data.length()).second;

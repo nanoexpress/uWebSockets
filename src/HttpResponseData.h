@@ -24,6 +24,7 @@
 
 #include "HttpParser.h"
 #include "AsyncSocketData.h"
+#include "FileTransfer.h"
 #include "ProxyParser.h"
 
 #include "MoveOnlyFunction.h"
@@ -131,6 +132,9 @@ private:
 
     /* What came in behind a request that is not done, if anything did */
     std::unique_ptr<BackPressure> held;
+
+    /* The file that is the body of the response, while it is sent */
+    std::unique_ptr<FileTransfer> file;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;
