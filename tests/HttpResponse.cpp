@@ -11,6 +11,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <thread>
 
@@ -399,6 +400,25 @@ int main() {
             }
             res->tryEnd("abc", 3);
         });
+    }).get("/header-after-write", [](auto *res, auto * /*req*/) {
+        /* Nothing of the head follows the start of the body */
+        res->write("foo");
+        res->writeHeader("x-late", "y");
+        res->writeHeaderLines("x-late: y\r\n");
+        res->end("bar");
+    }).get("/write-after-try-end", [](auto *res, auto * /*req*/) {
+        /* After a first tryEnd, a write is more of the body its Content-Length announced */
+        res->onAborted([]() {});
+        res->cork([res]() {
+            res->tryEnd("ab", 10);
+            res->writeHeader("x-late", "y");
+            res->write("cdefgh");
+            res->end("ijklmn");
+        });
+    }).get("/try-end-longer", [](auto *res, auto * /*req*/) {
+        /* A chunk longer than the total is the whole body */
+        res->onAborted([]() {});
+        res->tryEnd("abc", 1);
     }).get("/backpressure", [&](auto *res, auto * /*req*/) {
         res->onAborted([]() {});
         res->cork([res]() {
@@ -466,6 +486,18 @@ int main() {
             std::abort();
         }
         std::cout << "OK /try-end-empty" << std::endl;
+
+        expectChunked(port, "/header-after-write", "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
+        for (auto [path, length, body] : {std::tuple{"/write-after-try-end", "10", "abcdefghij"}, std::tuple{"/try-end-longer", "3", "abc"}}) {
+            std::string response = request(port, path);
+            if (response.find(std::string("Content-Length: ") + length + "\r\n") == std::string::npos || response.find("x-late") != std::string::npos || bodyOf(response) != body) {
+                std::cerr << path << ": ";
+                dump(response);
+                std::cerr << std::endl;
+                std::abort();
+            }
+            std::cout << "OK " << path << std::endl;
+        }
 
         std::string response = requestAfterBackpressure(port, "/backpressure", backpressureWritten);
         if (response.find("Transfer-Encoding: chunked\r\n") == std::string::npos) {

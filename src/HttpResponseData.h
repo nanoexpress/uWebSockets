@@ -120,6 +120,8 @@ private:
     MoveOnlyFunction<void(std::string_view, uint64_t)> inStream; // onData
     /* Outgoing offset */
     uintmax_t offset = 0;
+    /* The Content-Length the head announced, once a first tryEnd or end wrote it */
+    uintmax_t contentLength = 0;
 
     /* Let's track number of bytes since last timeout reset in data handler */
     unsigned int received_bytes_per_timeout = 0;
