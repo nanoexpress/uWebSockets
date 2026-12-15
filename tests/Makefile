@@ -28,6 +28,8 @@ endif
 	./HttpResponse
 	$(CXX) -std=c++17 -fsanitize=address -flto=auto -I../src -I../uSockets/src WebSocketDropped.cpp ../uSockets/*.o -lz -pthread -o WebSocketDropped
 	./WebSocketDropped
+	$(CXX) -std=c++17 -fsanitize=address -flto=auto -I../src -I../uSockets/src WebSocketAddress.cpp ../uSockets/*.o -lz -pthread -o WebSocketAddress
+	./WebSocketAddress
 
 performance:
 	$(CXX) -std=c++17 HttpRouter.cpp -O3 -o HttpRouter
