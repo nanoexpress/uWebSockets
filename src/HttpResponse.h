@@ -197,8 +197,8 @@ private:
         /* Write status if not already done */
         writeStatus(HTTP_200_OK);
 
-        /* If no total size given then assume this chunk is everything */
-        if (!totalSize) {
+        /* If no total size given, or one this chunk does not fit in, then assume this chunk is everything */
+        if (totalSize < data.length()) {
             totalSize = data.length();
         }
 
@@ -263,8 +263,16 @@ private:
         } else {
             size_t written = 0;
 
+            /* Once the head is out, the total is the Content-Length it announced, and nothing goes beyond it */
+            bool headWritten = httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED;
+            if (headWritten) {
+                totalSize = httpResponseData->contentLength;
+                data = data.substr(0, std::min<uintmax_t>(data.length(), totalSize > httpResponseData->offset ? totalSize - httpResponseData->offset : 0));
+            }
+            httpResponseData->contentLength = totalSize;
+
             /* Write content-length on first call */
-            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            if (!headWritten) {
                 /* Write mark, this propagates to WebSockets too */
                 writeMark();
 
@@ -325,8 +333,9 @@ private:
             /* Success is when we wrote the entire thing without any failures */
             bool success = written == data.length() && !failed;
 
-            /* If we are now at the end, start a timeout. Also start a timeout if we failed. */
-            if (!success || httpResponseData->offset == totalSize) {
+            /* If we are now at the end, start a timeout. Also start a timeout if we failed, or if an end left
+             * the body short of its Content-Length: the response stays open until it times out */
+            if (!success || httpResponseData->offset == totalSize || (headWritten && !optional)) {
                 Super::timeout(HTTP_TIMEOUT_S);
             }
 
@@ -334,8 +343,9 @@ private:
             /* I need to figure out if this line should rather be simply httpResponseData->offset == data.length() */
             /* No that can't be right, tryEnd with fake length should not complete the response even if the smaller chunk wrote in one go */
             /* Possibly need  to separate endWithoutBody and tryEnd with fake length into two separate calls with a boolean that explicitly marks isHeadOnly */
-            /* An empty chunk of tryEnd (optional) ends nothing: its total is still to come */
-            if (httpResponseData->offset == totalSize || (!data.length() && !optional)) {
+            /* An empty chunk of tryEnd (optional) ends nothing: its total is still to come. Once the head is
+             * out, only its total ends the body */
+            if (httpResponseData->offset == totalSize || (!data.length() && !optional && !headWritten)) {
                 markDone();
 
                 /* We need to check if we should close this socket here now */
@@ -379,6 +389,12 @@ public:
     void upgrade(UserData &&userData, std::string_view secWebSocketKey, std::string_view secWebSocketProtocol,
             std::string_view secWebSocketExtensions,
             struct us_socket_context_t *webSocketContext) {
+
+        /* Once a body is under way, this is no upgrade: the response is ended instead */
+        if (getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            internalEnd({nullptr, 0}, 0, false, false);
+            return;
+        }
 
         /* Extract needed parameters from WebSocketContextData */
         WebSocketContextData<SSL, UserData> *webSocketContextData = (WebSocketContextData<SSL, UserData> *) us_socket_context_ext(SSL, webSocketContext);
@@ -592,6 +608,11 @@ public:
     HttpResponse *writeHeaderLines(std::string_view lines) {
         writeStatus(HTTP_200_OK);
 
+        /* Nothing of the head follows its end */
+        if (getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            return this;
+        }
+
         /* An empty view may have no data, and memcpy must not be given a null pointer */
         if (lines.length()) {
             Super::write(lines.data(), (int) lines.length());
@@ -602,6 +623,11 @@ public:
     /* Write an HTTP header with string value */
     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
         writeStatus(HTTP_200_OK);
+
+        /* Nothing of the head follows its end, and what is not written says nothing of the framing */
+        if (getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            return this;
+        }
 
         if ((key.length() == 14 || key.length() == 17) && !noteFraming(key)) [[unlikely]] {
             return this;
@@ -699,6 +725,14 @@ public:
         if (!data.length()) {
             /* If you called us, then according to you it was fine to call us so it's fine to still call us */
             return true;
+        }
+
+        /* After a first tryEnd the body has the length its head announced: a write is more of it */
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED) {
+            data = data.substr(0, std::min<uintmax_t>(data.length(), httpResponseData->contentLength > httpResponseData->offset ? httpResponseData->contentLength - httpResponseData->offset : 0));
+            httpResponseData->offset += data.length();
+            return !data.length() || !Super::write(data.data(), (int) data.length()).second;
         }
 
         ensureChunkedBodyStarted();
