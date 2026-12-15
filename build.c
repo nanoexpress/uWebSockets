@@ -47,10 +47,12 @@ int main(int argc, char **argv) {
     // Heavily prefer boringssl over openssl
     if (env_is("WITH_BORINGSSL", "1")) {
         strcat(CFLAGS, " -I uSockets/boringssl/include -pthread -DLIBUS_USE_OPENSSL");
+        strcat(CXXFLAGS, " -DLIBUS_USE_OPENSSL");
         strcat(LDFLAGS, " -pthread uSockets/boringssl/build/ssl/libssl.a uSockets/boringssl/build/crypto/libcrypto.a");
     } else {
         // WITH_OPENSSL=1 enables OpenSSL 1.1+ support
         if (env_is("WITH_OPENSSL", "1")) {
+            strcat(CXXFLAGS, " -DLIBUS_USE_OPENSSL");
             // With problems on macOS, make sure to pass needed LDFLAGS required to find these
             strcat(LDFLAGS, " -lssl -lcrypto");
         } else {
