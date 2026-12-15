@@ -72,10 +72,10 @@ private:
 
         if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_WRITE_CALLED)) {
             writeMark();
-            /* An HTTP 1.0 client does not know chunks, the end of the connection is the end of its body */
+            /* An HTTP 1.0 client does not know chunks, the end of the connection is the end of a body without a length */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
-                writeAncientConnection(false);
-            } else {
+                writeAncientConnection(httpResponseData->state & HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN);
+            } else if (!(httpResponseData->state & (HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN | HttpResponseData<SSL>::HTTP_CODING_WRITTEN))) {
                 writeHeader("Transfer-Encoding", "chunked");
             }
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
@@ -103,11 +103,47 @@ private:
         }
     }
 
+    /* Whether what is written of the body goes as it is */
+    bool isWithoutChunks() {
+        int state = getHttpResponseData()->state;
+        return state & HttpResponseData<SSL>::HTTP_ANCIENT ||
+            (state & (HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN | HttpResponseData<SSL>::HTTP_CODING_WRITTEN)) == HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN;
+    }
+
+    /* With Content-Length or Transfer-Encoding the app frames the body itself: neither is written again, and the body
+     * goes as they say. Returns whether this header is to be written, HTTP 1.0 has no Transfer-Encoding (RFC 9112 6.1) */
+    bool noteFraming(std::string_view key) {
+        auto is = [key](std::string_view name) {
+            return std::equal(key.begin(), key.end(), name.begin(), name.end(), [](char a, char b) {
+                return (a | 32) == b;
+            });
+        };
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (is("content-length")) {
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN;
+        } else if (is("transfer-encoding")) {
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
+                return false;
+            }
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_CODING_WRITTEN;
+        }
+        return true;
+    }
+
+    /* End a response that has no body. One to HEAD says the length of the body, as the same one to GET would, if it is known */
+    void endBodiless(size_t length, bool closeConnection) {
+        int state = getHttpResponseData()->state;
+        bool isLengthKnown = length && !(state & (HttpResponseData<SSL>::HTTP_WITHOUT_LENGTH | HttpResponseData<SSL>::HTTP_CODING_WRITTEN));
+        /* A client may wait for the chunks of a 204 or 304, so no other response comes behind that, as in Node.js */
+        closeConnection |= (state & HttpResponseData<SSL>::HTTP_WITHOUT_LENGTH) && (state & HttpResponseData<SSL>::HTTP_CODING_WRITTEN);
+        endWithoutBody(isLengthKnown ? std::optional<size_t>(length) : std::nullopt, closeConnection);
+    }
+
     /* Emit one complete chunk: chunk-size CRLF chunk-data CRLF.
      * Super::write reports failed=true for backpressure even when all bytes
      * were queued, so the trailer must still be written. */
     bool writeChunk(std::string_view data) {
-        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
+        if (isWithoutChunks()) {
             return !Super::write(data.data(), (int) data.length()).second;
         }
 
@@ -185,6 +221,10 @@ private:
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
         }
 
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CODING_WRITTEN && allowContentLength) {
+            ensureChunkedBodyStarted();
+        }
+
         if (httpResponseData->state & HttpResponseData<SSL>::HTTP_WRITE_CALLED) {
 
             /* We do not have tryWrite-like functionalities, so ignore optional in this path */
@@ -196,7 +236,7 @@ private:
             }
 
             /* Terminating 0 chunk */
-            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT)) {
+            if (!isWithoutChunks()) {
                 Super::write("0\r\n\r\n", 5);
             }
 
@@ -233,7 +273,7 @@ private:
                 }
 
                 /* WebSocket upgrades does not allow content-length */
-                if (allowContentLength) {
+                if (allowContentLength && !(httpResponseData->state & HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN)) {
                     /* Even zero is a valid content-length */
                     char buf[20];
                     size_t length = (size_t) utils::u64toa(totalSize, buf);
@@ -513,6 +553,9 @@ public:
 
         /* Update status */
         httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
+        if (status.length() > 2 && (status[0] == '1' || ((status[0] == '2' || status[0] == '3') && status[1] == '0' && status[2] == '4'))) {
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_WITHOUT_BODY | HttpResponseData<SSL>::HTTP_WITHOUT_LENGTH;
+        }
 
         /* Common case: the whole line goes into the cork buffer in one piece */
         if (char *dst = Super::tryCorkReserve(9 + status.length() + 2)) {
@@ -545,6 +588,10 @@ public:
     /* Write an HTTP header with string value */
     HttpResponse *writeHeader(std::string_view key, std::string_view value) {
         writeStatus(HTTP_200_OK);
+
+        if ((key.length() == 14 || key.length() == 17) && !noteFraming(key)) [[unlikely]] {
+            return this;
+        }
 
         /* Common case: the whole line goes into the cork buffer in one piece */
         if (char *dst = Super::tryCorkReserve(key.length() + 2 + value.length() + 2)) {
@@ -579,6 +626,12 @@ public:
         /* Write status if not already done */
         writeStatus(HTTP_200_OK);
 
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) {
+            /* Nothing goes out before the end, which does not know the length then */
+            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN;
+            return;
+        }
+
         /* Terminate headers now; later write()/end() emit complete chunks only */
         ensureChunkedBodyStarted();
     }
@@ -594,12 +647,27 @@ public:
 
     /* End the response with an optional data chunk. Always starts a timeout. */
     void end(std::string_view data = {}, bool closeConnection = false) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) [[unlikely]] {
+            return endBodiless(data.length(), closeConnection);
+        }
         internalEnd(data, data.length(), false, true, closeConnection);
     }
 
     /* Try and end the response. Returns [true, true] on success.
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) [[unlikely]] {
+            endBodiless(std::max<size_t>(totalSize, data.length()), closeConnection);
+            return {true, true};
+        }
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_CODING_WRITTEN) [[unlikely]] {
+            /* In chunks, which are never written in part */
+            bool ok = write(data);
+            if ((getHttpResponseData()->offset += data.length()) >= totalSize) {
+                end({}, closeConnection);
+            }
+            return {ok, hasResponded()};
+        }
         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
         return {ok, hasResponded()};
     }
@@ -607,6 +675,11 @@ public:
     /* Write parts of the response in chunking fashion. Starts timeout if failed. */
     bool write(std::string_view data) {
         writeStatus(HTTP_200_OK);
+
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) {
+            beginWrite();
+            return true;
+        }
 
         /* Do not allow sending 0 chunks, they mark end of response */
         if (!data.length()) {

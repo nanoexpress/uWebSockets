@@ -107,7 +107,11 @@ private:
         HTTP_RESPONSE_PENDING = 8, // used
         HTTP_CONNECTION_CLOSE = 16, // used
         HTTP_WITHOUT_DATE = 32, // used
-        HTTP_ANCIENT = 64 // used, the request was HTTP 1.0
+        HTTP_ANCIENT = 64, // used, the request was HTTP 1.0
+        HTTP_WITHOUT_BODY = 128, // used, the response has no body: it is one to HEAD, or its status is 1xx, 204 or 304
+        HTTP_WITHOUT_LENGTH = 256, // used, the status is 1xx, 204 or 304
+        HTTP_LENGTH_WRITTEN = 512, // used, the app wrote Content-Length
+        HTTP_CODING_WRITTEN = 1024 // used, the app wrote Transfer-Encoding
     };
 
     /* Per socket event handlers */
