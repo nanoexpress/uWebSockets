@@ -50,6 +50,7 @@ namespace uWS {
     };
 
     template <bool, bool, typename> struct WebSocketContext;
+    template <bool> struct RawSocketContext;
 
 template <bool SSL>
 struct AsyncSocket {
@@ -60,6 +61,8 @@ struct AsyncSocket {
     template <bool, typename> friend struct WebSocketContextData;
     template <typename, typename> friend struct TopicTree;
     template <bool> friend struct HttpResponse;
+    template <bool> friend struct RawSocket;
+    template <bool> friend struct RawSocketContext;
 
 private:
     /* The events a poll can be changed to. uSockets has names for them, but only in its internal headers */
@@ -121,7 +124,8 @@ private:
      * read before, it has the text handled with the rest not decrypted yet, and any write until then makes it forget the
      * rest, which breaks the connection. The text of half a read never fills it. ssl_on_data takes each part as it
      * takes a read: the context is that of the socket by then, which the first part may have upgraded, and one that the
-     * first part shut down has no data handled. The second part is handed over also when the first paused the socket.
+     * first part shut down has no data handled. The second part is handed over also when the first paused the socket. One
+     * that the first part made raw decrypts the second itself.
      *
      * This stands on what uSockets does not promise: that ssl_on_data is all it calls with a read, that this has all the
      * text handled before it returns, and that the loop reads no more when it gets no socket back. Were the function
@@ -134,7 +138,8 @@ private:
                 int first = std::min<int>(length, LIBUS_RECV_BUFFER_LENGTH / 2);
                 s = (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data, first);
                 if (first != length && !us_socket_is_closed(SSL, s)) {
-                    s = (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data + first, length - first);
+                    s = RawSocketContext<SSL>::isRaw(s) ? RawSocketContext<SSL>::onCiphertext(s, data + first, length - first)
+                        : (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data + first, length - first);
                 }
                 return afterRead(s, length);
             });

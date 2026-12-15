@@ -1,0 +1,431 @@
+/*
+ * Authored by Alex Hultman, 2018-2026.
+ * Intellectual property of third-party.
+
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+
+ *     http://www.apache.org/licenses/LICENSE-2.0
+
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#ifndef UWS_RAWSOCKET_H
+#define UWS_RAWSOCKET_H
+
+/* A connection that HttpResponse::upgradeRaw took out of HTTP: bytes both ways. Each direction ends on its own, over TLS
+ * as well, nothing times out, and the app's close() leaves it alone */
+
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <string_view>
+
+#include "AsyncSocket.h"
+#include "MoveOnlyFunction.h"
+
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
+#ifdef LIBUS_USE_OPENSSL
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#endif
+
+namespace uWS {
+
+template <bool SSL>
+struct RawSocketData : AsyncSocketData<SSL> {
+    void *userData;
+
+    /* By us, and not by an error of the connection */
+    bool isClosed = false;
+
+    /* What came in and TLS has not read yet */
+    std::string_view ciphertext;
+
+    RawSocketData(AsyncSocketData<SSL> &&asyncSocketData, void *userData) : AsyncSocketData<SSL>(std::move(asyncSocketData)), userData(userData) {}
+};
+
+template <bool SSL>
+struct RawSocket : AsyncSocket<SSL> {
+    template <bool> friend struct RawSocketContext;
+private:
+    typedef AsyncSocket<SSL> Super;
+
+    RawSocketData<SSL> *getRawSocketData() {
+        return (RawSocketData<SSL> *) Super::getAsyncSocketData();
+    }
+
+    /* The client has ended what it sends */
+    bool hasEnded() {
+        return getRawSocketData()->readingStoppedBy & RawSocketData<SSL>::ENDED;
+    }
+
+    /* uSockets takes a connection that is gone for one that is full, and such a one is always writable. The system knows
+     * better: by an empty send, or on Windows, where that always succeeds, by a look at what there is to read */
+    bool isGone() {
+#ifdef _WIN32
+        char byte;
+        return recv(us_poll_fd((us_poll_t *) this), &byte, 1, MSG_PEEK) < 0 && WSAGetLastError() != WSAEWOULDBLOCK;
+#else
+#ifdef MSG_NOSIGNAL
+        constexpr int flags = MSG_NOSIGNAL;
+#else
+        constexpr int flags = 0;
+#endif
+        return send(us_poll_fd((us_poll_t *) this), "", 0, flags) < 0 && errno != EWOULDBLOCK;
+#endif
+    }
+
+    void setOption(int level, int name, int value) {
+        setsockopt(us_poll_fd((us_poll_t *) this), level, name, (const char *) &value, sizeof(value));
+    }
+
+public:
+    /* What upgradeRaw was given. The close handler is the last to see it */
+    void *getUserData() {
+        return getRawSocketData()->userData;
+    }
+
+    /* Writes what the connection takes now and returns how much that is. When it is not all, the drain handler is called
+     * once there is room again */
+    size_t write(std::string_view data) {
+        bool wasCorked = Super::isCorked();
+        /* What was kept of an earlier write goes first */
+        bool failed = Super::write(nullptr, 0, true).second;
+        size_t total = 0;
+        while (!failed && total < data.length()) {
+            /* TLS cannot take back a record it has begun to send, so one that did not leave whole is kept: SSL_write gets
+             * no more than a record at a time */
+            size_t length = std::min<size_t>(data.length() - total, SSL ? 16384 : INT_MAX);
+            auto result = Super::write(data.data() + total, (int) length, !SSL);
+            total += (size_t) result.first;
+            failed = result.second;
+        }
+        if (!failed && wasCorked && !Super::isCorked()) {
+            /* What did not fit into the cork buffer has sent it: the next writes are to go as one again */
+            Super::cork();
+        }
+        return total;
+    }
+
+    /* Sends the writes of the handler as one, as far as the cork buffer is free */
+    template <typename F>
+    void cork(F &&handler) {
+        bool isOurs = Super::canCork();
+        if (isOurs) {
+            Super::cork();
+        }
+        handler();
+        if (isOurs) {
+            Super::uncork();
+        }
+    }
+
+    /* Ends what we send, over TLS with a close_notify. Returns false while not all that was written has left: then it is
+     * to be called again by the drain handler. What the client sends still comes, until it ends that: if it has, this
+     * closes the connection */
+    bool end() {
+        bool failed = Super::uncork().second;
+#ifdef LIBUS_USE_OPENSSL
+        if constexpr (SSL) {
+            if (!failed && !getRawSocketData()->buffer.length()) {
+                ::SSL *ssl = (::SSL *) Super::getNativeHandle();
+                int sent = SSL_shutdown(ssl);
+                failed = sent < 0 && SSL_get_error(ssl, sent) == SSL_ERROR_WANT_WRITE && !isGone();
+                ERR_clear_error();
+            }
+        }
+#endif
+        if (failed || getRawSocketData()->buffer.length()) {
+            return false;
+        }
+        us_socket_shutdown(0, (us_socket_t *) this);
+        if (hasEnded()) {
+            close();
+        }
+        return true;
+    }
+
+    /* Closes the connection. What write took and the kernel did not is lost */
+    void close() {
+        Super::uncork();
+        getRawSocketData()->isClosed = true;
+        Super::close();
+    }
+
+    /* Nothing more is read, which holds the client back: what was read already still comes. Writing goes on */
+    void pause() {
+        Super::stopReading(RawSocketData<SSL>::PAUSE);
+    }
+
+    void resume() {
+        Super::startReading(RawSocketData<SSL>::PAUSE);
+    }
+
+    void setNoDelay(bool enable) {
+        setOption(IPPROTO_TCP, TCP_NODELAY, enable);
+    }
+
+    /* Probes a client that says nothing, as libuv does: after delay seconds (0: when the system thinks fit) ten times, a
+     * second apart */
+    void setKeepAlive(bool enable, int delay) {
+        setOption(SOL_SOCKET, SO_KEEPALIVE, enable);
+        if (enable && delay > 0) {
+#if defined(TCP_KEEPIDLE)
+            setOption(IPPROTO_TCP, TCP_KEEPIDLE, delay);
+#elif defined(TCP_KEEPALIVE)
+            setOption(IPPROTO_TCP, TCP_KEEPALIVE, delay);
+#endif
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+            setOption(IPPROTO_TCP, TCP_KEEPINTVL, 1);
+            setOption(IPPROTO_TCP, TCP_KEEPCNT, 10);
+#endif
+        }
+    }
+
+    using Super::getRemoteAddressAsText;
+    using Super::getRemotePort;
+
+    /* Our address, empty on failure */
+    std::string_view getLocalAddressAsText() {
+        struct sockaddr_storage address;
+        socklen_t length = sizeof(address);
+        if (!getsockname(us_poll_fd((us_poll_t *) this), (struct sockaddr *) &address, &length)) {
+            if (address.ss_family == AF_INET) {
+                return Super::addressAsText({(char *) &((struct sockaddr_in *) &address)->sin_addr, 4});
+            }
+            if (address.ss_family == AF_INET6) {
+                return Super::addressAsText({(char *) &((struct sockaddr_in6 *) &address)->sin6_addr, 16});
+            }
+        }
+        return {};
+    }
+
+    /* Our port, or -1 on failure */
+    int getLocalPort() {
+        return us_socket_local_port(SSL, (us_socket_t *) this);
+    }
+};
+
+/* What becomes of the raw sockets of an app. All handlers are required. What they write is sent as one */
+template <bool SSL>
+struct RawSocketBehavior {
+    /* Once, with what the client sent behind the request and is here already */
+    MoveOnlyFunction<void(RawSocket<SSL> *, std::string_view)> open = nullptr;
+    MoveOnlyFunction<void(RawSocket<SSL> *, std::string_view)> data = nullptr;
+    /* There is room again after a write or an end that failed, and now and then without one */
+    MoveOnlyFunction<void(RawSocket<SSL> *)> drain = nullptr;
+    /* The client has ended what it sends, which may still receive */
+    MoveOnlyFunction<void(RawSocket<SSL> *)> end = nullptr;
+    /* The connection is gone: by close(), because both ends ended, or (true) by an error */
+    MoveOnlyFunction<void(RawSocket<SSL> *, bool)> close = nullptr;
+};
+
+template <bool SSL>
+struct RawSocketContext {
+    template <bool> friend struct AsyncSocket;
+    template <bool> friend struct TemplatedApp;
+    template <bool> friend struct HttpContext;
+    template <bool> friend struct HttpResponse;
+private:
+    RawSocketContext() = delete;
+
+    us_socket_context_t *getSocketContext() {
+        return (us_socket_context_t *) this;
+    }
+
+    RawSocketBehavior<SSL> *getBehavior() {
+        return (RawSocketBehavior<SSL> *) us_socket_context_ext(SSL, getSocketContext());
+    }
+
+    static RawSocketBehavior<SSL> *getBehavior(us_socket_t *s) {
+        return ((RawSocketContext *) us_socket_context(SSL, s))->getBehavior();
+    }
+
+    static us_socket_t *onData(us_socket_t *s, std::string_view data) {
+        RawSocket<SSL> *rawSocket = (RawSocket<SSL> *) s;
+        rawSocket->cork([rawSocket, data, s]() {
+            getBehavior(s)->data(rawSocket, data);
+        });
+        return s;
+    }
+
+    static us_socket_t *onEnd(us_socket_t *s) {
+        RawSocket<SSL> *rawSocket = (RawSocket<SSL> *) s;
+        if (!rawSocket->hasEnded()) {
+            rawSocket->AsyncSocket<SSL>::stopReading(RawSocketData<SSL>::ENDED);
+            rawSocket->cork([rawSocket, s]() {
+                getBehavior(s)->end(rawSocket);
+            });
+        }
+        return s;
+    }
+
+#ifdef LIBUS_USE_OPENSSL
+    /* How uSockets reads TLS is made for HTTP: a close_notify closes the connection, without what came before it in the
+     * same read and with what is still to be sent, and nothing is read once ours was sent. So a raw socket reads its TLS
+     * here, through a BIO of its own */
+    static int readCiphertext(BIO *bio, char *dst, int length) {
+        std::string_view &ciphertext = ((RawSocket<SSL> *) BIO_get_data(bio))->getRawSocketData()->ciphertext;
+        BIO_clear_retry_flags(bio);
+        if (!ciphertext.length()) {
+            BIO_set_retry_read(bio);
+            return -1;
+        }
+        size_t copied = ciphertext.copy(dst, (size_t) length);
+        ciphertext.remove_prefix(copied);
+        return (int) copied;
+    }
+
+    static int writeCiphertext(BIO *bio, const char *data, int length) {
+        BIO_clear_retry_flags(bio);
+        us_socket_t *s = (us_socket_t *) BIO_get_data(bio);
+        int written = us_socket_write(0, s, data, length, 0);
+        /* As AsyncSocket::writeToSocket, for what TLS writes of its own */
+        if (((RawSocket<SSL> *) s)->getRawSocketData()->readingStoppedBy) {
+            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s));
+        }
+        if (!written) {
+            BIO_set_retry_write(bio);
+            return -1;
+        }
+        return written;
+    }
+
+    static void ownTls(us_socket_t *s) {
+        static BIO_METHOD *method = []() {
+            BIO_METHOD *method = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "raw socket");
+            BIO_meth_set_read(method, readCiphertext);
+            BIO_meth_set_write(method, writeCiphertext);
+            BIO_meth_set_ctrl(method, [](BIO *, int cmd, long, void *) -> long {
+                return cmd == BIO_CTRL_FLUSH;
+            });
+            return method;
+        }();
+        BIO *bio = BIO_new(method);
+        BIO_set_init(bio, 1);
+        BIO_set_data(bio, s);
+        SSL_set_bio((::SSL *) us_socket_get_native_handle(SSL, s), bio, bio);
+    }
+
+    /* The BIO of uSockets is for all the sockets of a loop */
+    static bool isRaw(us_socket_t *s) {
+        return BIO_get_data(SSL_get_rbio((::SSL *) us_socket_get_native_handle(SSL, s))) == s;
+    }
+
+    static us_socket_t *onCiphertext(us_socket_t *s, char *data, int length) {
+        ((RawSocket<SSL> *) s)->getRawSocketData()->ciphertext = {data, (size_t) length};
+
+        ::SSL *ssl = (::SSL *) us_socket_get_native_handle(SSL, s);
+        char plaintext[65536];
+        for (int read; ; ) {
+            int total = 0;
+            while (total < (int) sizeof(plaintext) && (read = SSL_read(ssl, plaintext + total, (int) sizeof(plaintext) - total)) > 0) {
+                total += read;
+            }
+            /* Asked before the handler, which may write */
+            int error = read > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, read);
+            if (total && us_socket_is_closed(SSL, onData(s, {plaintext, (size_t) total}))) {
+                return s;
+            }
+            switch (error) {
+            case SSL_ERROR_NONE:
+                break;
+            case SSL_ERROR_WANT_READ:
+                return s;
+            case SSL_ERROR_ZERO_RETURN:
+                return onEnd(s);
+            default:
+                ERR_clear_error();
+                return us_socket_close(SSL, s, 0, nullptr);
+            }
+        }
+    }
+#endif
+
+    RawSocketContext *init() {
+        us_socket_context_on_data(0, getSocketContext(), [](us_socket_t *s, char *data, int length) {
+#ifdef LIBUS_USE_OPENSSL
+            if constexpr (SSL) {
+                return AsyncSocket<SSL>::afterRead(onCiphertext(s, data, length), length);
+            }
+#endif
+            return AsyncSocket<SSL>::afterRead(onData(s, {data, (size_t) length}), length);
+        });
+
+        us_socket_context_on_writable(SSL, getSocketContext(), [](us_socket_t *s) {
+            RawSocket<SSL> *rawSocket = (RawSocket<SSL> *) s;
+            if (rawSocket->isGone()) {
+                return us_socket_close(SSL, s, 0, nullptr);
+            }
+            /* What was corked and did not leave goes first */
+            if (!rawSocket->AsyncSocket<SSL>::write(nullptr, 0, true).second) {
+                rawSocket->cork([rawSocket, s]() {
+                    getBehavior(s)->drain(rawSocket);
+                });
+            }
+            return s;
+        });
+
+        /* Without SSL: with it uSockets closes instead */
+        us_socket_context_on_end(0, getSocketContext(), onEnd);
+
+        us_socket_context_on_close(SSL, getSocketContext(), [](us_socket_t *s, int, void *) {
+            RawSocketData<SSL> *rawSocketData = ((RawSocket<SSL> *) s)->getRawSocketData();
+            /* Once ours was sent, uSockets takes the end of the client for this */
+            bool failed = !rawSocketData->isClosed && !us_socket_is_shut_down(0, s);
+            getBehavior(s)->close((RawSocket<SSL> *) s, failed);
+            rawSocketData->~RawSocketData<SSL>();
+            return s;
+        });
+
+        return this;
+    }
+
+    static RawSocketContext *create(us_socket_context_t *parentSocketContext, RawSocketBehavior<SSL> &&behavior) {
+        RawSocketContext *rawSocketContext = (RawSocketContext *) us_create_child_socket_context(SSL, parentSocketContext, sizeof(RawSocketBehavior<SSL>));
+        new (rawSocketContext->getBehavior()) RawSocketBehavior<SSL>(std::move(behavior));
+        return rawSocketContext->init();
+    }
+
+    void free() {
+        getBehavior()->~RawSocketBehavior<SSL>();
+        us_socket_context_free(SSL, getSocketContext());
+    }
+
+    /* Takes the socket over from the context it is in, whose ext is destructed already. This invalidates s */
+    RawSocket<SSL> *adopt(us_socket_t *s, AsyncSocketData<SSL> &&asyncSocketData, void *userData) {
+        s = us_socket_context_adopt_socket(SSL, getSocketContext(), s, sizeof(RawSocketData<SSL>));
+        new (us_socket_ext(SSL, s)) RawSocketData<SSL>(std::move(asyncSocketData), userData);
+#ifdef LIBUS_USE_OPENSSL
+        if constexpr (SSL) {
+            ownTls(s);
+        }
+#endif
+        return (RawSocket<SSL> *) s;
+    }
+
+    /* Calls the open handler. Returns the socket */
+    us_socket_t *open(RawSocket<SSL> *rawSocket, std::string_view head) {
+        rawSocket->cork([this, rawSocket, head]() {
+            getBehavior()->open(rawSocket, head);
+        });
+        return (us_socket_t *) rawSocket;
+    }
+};
+
+}
+
+#endif // UWS_RAWSOCKET_H

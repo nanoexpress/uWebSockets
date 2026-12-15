@@ -26,6 +26,7 @@
 
 namespace uWS {
 template<bool> struct HttpResponse;
+template<bool> struct RawSocketContext;
 struct HttpRequest;
 
 template <bool SSL>
@@ -51,8 +52,12 @@ private:
 
     /* The routers of removed server names: a connection made under such a name is routed by its router until it closes */
     std::vector<std::unique_ptr<HttpRouter<RouterData>>> removedRouters;
+    /* The context of the connections upgradeRaw takes out of HTTP, if App::raw was called */
+    RawSocketContext<SSL> *rawSocketContext = nullptr;
+    /* What became of the socket being parsed, if its request upgraded it */
     void *upgradedWebSocket = nullptr;
-    bool isParsingHttp = false;
+    /* The socket whose requests are being parsed and handled */
+    void *parsedSocket = nullptr;
 
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;
