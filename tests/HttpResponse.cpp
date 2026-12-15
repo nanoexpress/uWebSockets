@@ -1,6 +1,7 @@
 #include "../src/App.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -10,6 +11,7 @@
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <string_view>
@@ -312,12 +314,29 @@ static void expectChunked(int port, const char *path, std::string_view expectedB
     std::cout << "OK " << path << std::endl;
 }
 
+/* An open file with this content, which has no name any more */
+static int makeFile(const std::string &content) {
+    int fd = ::open("HttpResponse.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ::unlink("HttpResponse.tmp") != 0 || ::write(fd, content.data(), content.size()) != (ssize_t) content.size()) {
+        std::cerr << "no file: " << std::strerror(errno) << std::endl;
+        std::abort();
+    }
+    return fd;
+}
+
 int main() {
     uWS::App app;
     uWS::Loop *loop = uWS::Loop::get();
     int port = 0;
     std::atomic<bool> backpressureWritten{false};
     std::atomic<int> bigServed{0};
+    std::string content(8000000, '0');
+    for (size_t i = 0; i < content.size(); i++) {
+        content[i] = (char) ('0' + i * i % 101 % 10);
+    }
+    int file = makeFile(content);
+    std::atomic<bool> fileWritten{false};
+    std::atomic<int> filesSent{0}, filesCut{0};
     constexpr int chunkSize = 64 * 1024;
     constexpr int maxFillChunks = 512;
 
@@ -415,6 +434,15 @@ int main() {
             res->write("cdefgh");
             res->end("ijklmn");
         });
+    }).get("/begin-after-try-end", [](auto *res, auto * /*req*/) {
+        /* Nor is there anything before that body */
+        res->onAborted([]() {});
+        res->cork([res]() {
+            res->tryEnd("ab", 4);
+            res->writeContinue();
+            res->beginWrite();
+            res->end("cd");
+        });
     }).get("/try-end-longer", [](auto *res, auto * /*req*/) {
         /* A chunk longer than the total is the whole body */
         res->onAborted([]() {});
@@ -437,6 +465,30 @@ int main() {
             res->end();
         });
         backpressureWritten.store(true);
+    }).any("/file", [&](auto *res, auto *req) {
+        /* The file from its second byte on, as many as the query says */
+        auto ended = std::make_shared<bool>(false);
+        if (!res->canSendFile()) {
+            std::cerr << "cannot send a file" << std::endl;
+            std::abort();
+        }
+        res->sendFile(::dup(file), 1, std::stoul(std::string(req->getQuery())), [&filesSent, &filesCut, ended](bool sent) {
+            (sent ? filesSent : filesCut)++;
+            *ended = true;
+        });
+        if (!*ended) {
+            /* None of this goes out: the file is the body */
+            res->writeContinue();
+            res->writeHeader("x-late", "y");
+            res->beginWrite();
+            res->write("x");
+            res->tryEnd("x", 1);
+            res->end("x");
+        }
+        fileWritten.store(true);
+    }).get("/file-after-write", [](auto *res, auto * /*req*/) {
+        res->write("foo");
+        res->end(res->canSendFile() ? "can" : "cannot");
     }).any("/text", [](auto *res, auto * /*req*/) {
         res->end("hello");
     }).get("/slow", [](auto *res, auto *req) {
@@ -467,7 +519,7 @@ int main() {
         return 1;
     }
 
-    std::thread client([loop, &app, port, &backpressureWritten, &bigServed]() {
+    std::thread client([loop, &app, port, &backpressureWritten, &bigServed, &content, &fileWritten, &filesSent, &filesCut]() {
         expectChunked(port, "/write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-end", "0\r\n\r\n");
@@ -488,7 +540,7 @@ int main() {
         std::cout << "OK /try-end-empty" << std::endl;
 
         expectChunked(port, "/header-after-write", "3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n");
-        for (auto [path, length, body] : {std::tuple{"/write-after-try-end", "10", "abcdefghij"}, std::tuple{"/try-end-longer", "3", "abc"}}) {
+        for (auto [path, length, body] : {std::tuple{"/write-after-try-end", "10", "abcdefghij"}, std::tuple{"/begin-after-try-end", "4", "abcd"}, std::tuple{"/try-end-longer", "3", "abc"}}) {
             std::string response = request(port, path);
             if (response.find(std::string("Content-Length: ") + length + "\r\n") == std::string::npos || response.find("x-late") != std::string::npos || bodyOf(response) != body) {
                 std::cerr << path << ": ";
@@ -537,6 +589,24 @@ int main() {
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\n"
             "HTTP/1.1 204 No Content\r\nuWebSockets: 20\r\n\r\n"
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nuWebSockets: 20\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false);
+
+        /* A file is a body like any other: what was asked behind it comes after it, and HEAD gets none of it. When it is
+         * shorter than the head said, the connection closes */
+        expectExchange(port, "GET /file?3 HTTP/1.1\r\nHost: a\r\n\r\nHEAD /file?3 HTTP/1.1\r\nHost: a\r\n\r\nGET /text HTTP/1.1\r\nHost: a\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 3\r\n\r\n" + content.substr(1, 3) +
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 3\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\nhello", false);
+        expectChunked(port, "/file-after-write", "3\r\nfoo\r\n6\r\ncannot\r\n0\r\n\r\n");
+        fileWritten.store(false);
+        if (bodyOf(requestAfterBackpressure(port, "/file?7999999", fileWritten)) != std::string_view(content).substr(1)) {
+            std::cerr << "/file: other bytes than the file has" << std::endl;
+            std::abort();
+        }
+        if (bodyOf(request(port, "/file?8000000")) != std::string_view(content).substr(1) || filesSent != 3 || filesCut != 1) {
+            std::cerr << "/file: " << filesSent << " sent and " << filesCut << " cut short" << std::endl;
+            std::abort();
+        }
+        std::cout << "OK /file" << std::endl;
 
         /* A client that pipelines requests and reads no answer: each waits for the answer in front of it to be sent */
         {

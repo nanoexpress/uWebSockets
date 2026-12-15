@@ -165,8 +165,14 @@ private:
                 httpResponseData->onAborted();
             }
 
+            std::unique_ptr<FileTransfer> file = std::move(httpResponseData->file);
+
             /* Destruct socket ext */
             httpResponseData->~HttpResponseData<SSL>();
+
+            if (file) {
+                HttpResponse<SSL>::endFile(std::move(file), false);
+            }
 
             return s;
         });
@@ -262,7 +268,7 @@ private:
                 }
 
                 /* Returning from a request handler without responding or attaching an onAborted handler is ill-use */
-                if (!((HttpResponse<SSL> *) s)->hasResponded() && !httpResponseData->onAborted) {
+                if (!((HttpResponse<SSL> *) s)->hasResponded() && !httpResponseData->onAborted && !httpResponseData->file) {
                     /* Throw exception here? */
                     std::cerr << "Error: Returning from a request handler without responding or attaching an abort handler is forbidden!"
                               << std::endl
@@ -285,8 +291,8 @@ private:
 
                     /* Todo: can this handle timeout for non-post as well? */
                     if (maxRemainingBodyLength == 0) {
-                        /* If we just got the last chunk (or empty chunk), disable timeout */
-                        us_socket_timeout(SSL, (struct us_socket_t *) user, 0);
+                        /* If we just got the last chunk (or empty chunk), disable timeout, unless a file is being sent */
+                        us_socket_timeout(SSL, (struct us_socket_t *) user, httpResponseData->file ? LIBUS_TIMEOUT_GRANULARITY : 0);
                     } else {
                         /* We still have some more data coming in later, so reset timeout */
                         /* Only reset timeout if we got enough bytes (16kb/sec) since last time we reset here */
@@ -464,6 +470,11 @@ private:
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
 
+            if (httpResponseData->file) {
+                ((HttpResponse<SSL> *) s)->sendMoreOfFile();
+                return handleHeld(s);
+            }
+
             /* Ask the developer to write data and return success (true) or failure (false), OR skip sending anything and return success (true). */
             if (httpResponseData->onWritable) {
                 /* We are now writable, so hang timeout again, the user does not have to do anything so we should hang until end or tryEnd rearms timeout */
@@ -517,8 +528,18 @@ private:
         /* Handle socket timeouts, simply close them so to not confuse client with FIN */
         us_socket_context_on_timeout(SSL, getSocketContext(), [](us_socket_t *s) {
 
-            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
+
+#ifdef UWS_HAS_SENDFILE
+            /* While a file is sent this is every tick, until the client has taken nothing for HTTP_IDLE_TIMEOUT_S */
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
+            if (httpResponseData->file && httpResponseData->file->countStalledTicks((int) (intptr_t) us_socket_get_native_handle(0, s)) * LIBUS_TIMEOUT_GRANULARITY < HTTP_IDLE_TIMEOUT_S) {
+                asyncSocket->timeout(LIBUS_TIMEOUT_GRANULARITY);
+                return s;
+            }
+#endif
+
+            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
             return asyncSocket->close();
 
         });
