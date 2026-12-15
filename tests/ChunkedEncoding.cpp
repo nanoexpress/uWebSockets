@@ -201,9 +201,55 @@ void testWithoutTrailer() {
     }
 }
 
+/* A size has a digit, lines end with CRLF alone, and trailers are field lines (RFC 9112 7.1). In reads of any length */
+void testFraming() {
+    struct {
+        std::string encoded;
+        bool valid;
+    } cases[] = {
+        {"5\r\nhello\r\n0\r\n\r\n", true},
+        {"5;a=b;c=\"d;e\"\r\nhello\r\n0\r\n\r\n", true},
+        {"A\r\n0123456789\r\n0\r\nX-Trailer: 1\r\nY:\t2 \r\n\r\n", true},
+        {"5\nhello\r\n0\r\n\r\n", false},
+        {"5\r\nhello\n0\r\n\r\n", false},
+        {"5\r\nhello\r\n0\n\r\n", false},
+        {"5\r\nhello\r\n0\r\n\n", false},
+        {"5;a\nhello\r\n0\r\n\r\n", false},
+        {"\r\nhello\r\n0\r\n\r\n", false},
+        {"5\r\nhello\r\n\r\n\r\n", false},
+        {";a\r\n\r\n", false},
+        {"0\r\nno colon\r\n\r\n", false},
+        {"0\r\na b: c\r\n\r\n", false},
+        {"0\r\n: c\r\n\r\n", false},
+        {std::string("0\r\na: \0\r\n\r\n", 11), false},
+        {"0\r\na: b\rc\r\n\r\n", false},
+        {"0\r\na: b\r\n c\r\n\r\n", false},
+    };
+
+    for (auto &c : cases) {
+        for (size_t maxConsume = 1; maxConsume <= c.encoded.length(); maxConsume++) {
+            std::string_view encoded = c.encoded;
+            uint64_t state = uWS::STATE_IS_CHUNKED;
+            while (encoded.length() && state && !uWS::isParsingInvalidChunkedEncoding(state)) {
+                std::string_view data = encoded.substr(0, maxConsume);
+                size_t before = data.length();
+                for (auto chunk : uWS::ChunkIterator(&data, &state, true)) {
+                }
+                encoded.remove_prefix(before - data.length());
+            }
+            bool valid = !state && !encoded.length();
+            if (valid != c.valid) {
+                std::cerr << "testFraming failed for " << (c.valid ? "valid" : "invalid") << " case " << &c - cases << " in reads of " << maxConsume << std::endl;
+                std::abort();
+            }
+        }
+    }
+}
+
 int main() {
 
     testWithoutTrailer();
+    testFraming();
 
     for (int i = 1; i < 1000; i++) {
         runBetterTest(i);
