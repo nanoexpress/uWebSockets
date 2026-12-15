@@ -533,6 +533,71 @@ void testEarly() {
     assert(result == "1R1");
 }
 
+/* What removing handlers leaves behind: a method without routes never gets those of another method */
+void testRemoved() {
+    std::cout << "TestRemoved" << std::endl;
+    uWS::HttpRouter<int> r;
+    std::string result;
+
+    r.add({"GET"}, "/a", [&result](auto *) {
+        result += "G";
+        return true;
+    });
+    r.add({"PUT"}, "/a", [&result](auto *) {
+        result += "U";
+        return true;
+    });
+    r.add({"*"}, "/*", [&result](auto *) {
+        result += "A";
+        return true;
+    }, r.LOW_PRIORITY);
+    assert(r.route("POST", "/a"));
+    assert(result == "A");
+    result.clear();
+
+    /* With the any node culled, the last method node is PUT, then GET */
+    assert(r.remove("*", "/*", r.LOW_PRIORITY));
+    assert(!r.route("POST", "/a"));
+    assert(!r.route("DELETE", "/a"));
+    assert(r.route("PUT", "/a"));
+    assert(r.route("GET", "/a"));
+    assert(result == "UG");
+    result.clear();
+    assert(r.remove("PUT", "/a", r.MEDIUM_PRIORITY));
+    assert(!r.route("PUT", "/a"));
+    assert(!r.route("POST", "/a"));
+    assert(result == "");
+}
+
+/* A handler that adds or removes routes, its own among them, changes nothing of the request being routed */
+void testChangesWhileRouting() {
+    std::cout << "TestChangesWhileRouting" << std::endl;
+    uWS::HttpRouter<int> r;
+    std::string result;
+
+    r.add({"GET"}, "/a/:id", [&r, &result](auto *) {
+        r.remove("GET", "/a/:id", r.MEDIUM_PRIORITY);
+        for (int i = 0; i < 64; i++) {
+            r.add({"GET"}, "/b" + std::to_string(i), [&result](auto *) {
+                result += "B";
+                return true;
+            });
+        }
+        result += "R";
+        return false;
+    });
+    r.add({"GET"}, "/a/*", [&result](auto *) {
+        result += "W";
+        return true;
+    });
+    assert(r.route("GET", "/a/1"));
+    assert(result == "RW");
+    result.clear();
+    assert(r.route("GET", "/a/1"));
+    assert(r.route("GET", "/b63"));
+    assert(result == "WB");
+}
+
 #include <chrono>
 
 void testPerformance() {
@@ -566,5 +631,7 @@ int main() {
     testBugReports();
     testParameters();
     testEarly();
+    testRemoved();
+    testChangesWhileRouting();
     testPerformance();
 }
