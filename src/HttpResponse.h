@@ -117,6 +117,17 @@ private:
 #endif
     }
 
+    /* The response is complete */
+    void markDone() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        httpResponseData->markDone();
+
+        /* The requests that waited for it go on in the writable event, not inside of the call that ended the response */
+        if (httpResponseData->held) {
+            Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
+        }
+    }
+
     /* Returns true on success, indicating that it might be feasible to write more data.
      * Will start timeout if stream reaches totalSize or write failure. */
     bool internalEnd(std::string_view data, uintmax_t totalSize, bool optional, bool allowContentLength = true, bool closeConnection = false) {
@@ -160,7 +171,7 @@ private:
             /* Terminating 0 chunk */
             Super::write("0\r\n\r\n", 5);
 
-            httpResponseData->markDone();
+            markDone();
 
             /* We need to check if we should close this socket here now */
             if (!Super::isCorked()) {
@@ -251,7 +262,7 @@ private:
             /* No that can't be right, tryEnd with fake length should not complete the response even if the smaller chunk wrote in one go */
             /* Possibly need  to separate endWithoutBody and tryEnd with fake length into two separate calls with a boolean that explicitly marks isHeadOnly */
             if (httpResponseData->offset == totalSize || !data.length()) {
-                httpResponseData->markDone();
+                markDone();
 
                 /* We need to check if we should close this socket here now */
                 if (!Super::isCorked()) {
