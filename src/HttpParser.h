@@ -124,6 +124,8 @@ private:
 
 public:
     HttpRequest() {}
+    /* headers and lastHeader can point into the request itself, so it stays where it is made */
+    HttpRequest(HttpRequest &&) = delete;
 
     bool isAncient() {
         return ancientHttp;
