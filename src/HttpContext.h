@@ -427,6 +427,8 @@ private:
             std::unique_ptr<BackPressure> held = std::move(httpResponseData->held);
             unsigned int length = (unsigned int) held->length();
             held->resize(length + MINIMUM_HTTP_POST_PADDING);
+            /* Read the socket again, which throttleHeld stopped: if what is left of this is held again, it stops again */
+            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s) | AsyncSocket<SSL>::POLL_READABLE);
             auto [returnedSocket, left] = handleData(s, (char *) held->data(), (int) length);
             if (left) {
                 held->resize(length);
