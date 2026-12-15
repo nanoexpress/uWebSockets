@@ -19,7 +19,7 @@ struct Parsed {
     void *returned = nullptr;
     unsigned int err = 0;
     bool ancient = false;
-    std::string url;
+    std::string url, last;
 
     bool accepted() {
         return returned == (void *) 13;
@@ -36,6 +36,7 @@ static Parsed parse(std::vector<std::string> reads, void *atEnd = nullptr) {
             parsed.requests++;
             parsed.ancient = req->isAncient();
             parsed.url = req->getUrl();
+            parsed.last = req->getHeader("last");
             return s;
         }, [&parsed, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
             if (remaining) {
@@ -278,6 +279,30 @@ int main() {
     require(!parse({"GET / HTTP/1.1\r\nHost: a\r\n\r\n"}).ancient, "HTTP/1.1 is not ancient");
     require(!parse({"GET / HTTP/1.0\r\nHost\r\n\r\n"}).accepted(), "HTTP/1.0 with a field line without a colon");
     require(!parse({"GET / HTTP/1.1\r\n\r\n"}).accepted(), "HTTP/1.1 without Host");
+
+    /* A head may have 16384 bytes and 1000 field lines, as with Node.js; beyond, 431. In one read and in two */
+    auto sized = [](size_t total) {
+        std::string start = "GET / HTTP/1.1\r\nHost: a\r\nX: ";
+        return start + std::string(total - start.length() - 4, 'v') + "\r\n\r\n";
+    };
+    auto lines = [](int count) {
+        std::string request = "GET / HTTP/1.1\r\nHost: a\r\n";
+        for (int i = 2; i < count; i++) {
+            request += "x" + std::to_string(i) + ": " + std::to_string(i) + "\r\n";
+        }
+        return request + "last: yes\r\n\r\n";
+    };
+    for (auto [request, accept] : {std::pair{sized(16384), true}, {sized(16385), false}, {lines(1000), true}, {lines(1001), false}}) {
+        for (size_t at : {request.length(), request.length() / 2}) {
+            Parsed parsed = parse(cut(request, at));
+            bool ok = accept ? parsed.accepted() && parsed.last == (request.find("last") != std::string::npos ? "yes" : "")
+                             : parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
+            require(ok, "a head of " + std::to_string(request.length()) + " bytes cut at " + std::to_string(at));
+        }
+    }
+    for (int count = 90; count < 110; count++) {
+        require(parse({lines(count)}).last == "yes", "the last of " + std::to_string(count) + " field lines");
+    }
 
     std::cout << "ALL PARSER CASES DONE" << std::endl;
 }

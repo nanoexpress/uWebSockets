@@ -26,6 +26,7 @@
 #include <cstring>
 #include <algorithm>
 #include <climits>
+#include <memory>
 #include <string_view>
 #include <map>
 #include "MoveOnlyFunction.h"
@@ -70,9 +71,10 @@ std::optional<T *> optional_ptr(T *ptr) {
     return ptr ? std::optional<T *>(ptr) : std::nullopt;
 }
 
-static const size_t MAX_FALLBACK_SIZE = (size_t) atoi(optional_ptr(getenv("UWS_HTTP_MAX_HEADERS_SIZE")).value_or((char *) "4096"));
+/* A request with a larger head, or with more headers, is refused with 431. The defaults are those of Node.js */
+static const size_t MAX_FALLBACK_SIZE = (size_t) atoi(optional_ptr(getenv("UWS_HTTP_MAX_HEADERS_SIZE")).value_or((char *) "16384"));
 #ifndef UWS_HTTP_MAX_HEADERS_COUNT
-#define UWS_HTTP_MAX_HEADERS_COUNT 100
+#define UWS_HTTP_MAX_HEADERS_COUNT 1000
 #endif
 
 struct HttpRequest {
@@ -83,11 +85,18 @@ private:
     struct Header {
         std::string_view key, value;
     };
+    /* A table is the request line, this many headers and an empty key. The rare request with more headers
+     * than there is room for in here gets a table from the heap */
+    static const unsigned int USUAL_HEADERS_COUNT = UWS_HTTP_MAX_HEADERS_COUNT < 98 ? UWS_HTTP_MAX_HEADERS_COUNT : 98;
     /* In a union so that constructing a request does not zero the whole table:
      * the parser writes every entry up to the terminating empty key before any read */
     union {
-        Header headers[UWS_HTTP_MAX_HEADERS_COUNT];
+        Header usualHeaders[USUAL_HEADERS_COUNT + 2];
     };
+    std::unique_ptr<Header[]> manyHeaders;
+    Header *headers = usualHeaders;
+    /* Where the empty key goes at the latest */
+    Header *lastHeader = usualHeaders + USUAL_HEADERS_COUNT + 1;
     bool ancientHttp;
     unsigned int querySeparator;
     bool didYield;
@@ -98,6 +107,19 @@ private:
     HeaderLookupFilter bf;
     std::pair<int, std::string_view *> currentParameters;
     std::map<std::string, unsigned short, std::less<>> *currentParameterOffsets = nullptr;
+
+    /* Makes room for as many headers as are allowed and moves next, where the next one goes, along.
+     * Returns false if there already is */
+    bool growHeaders(Header *&next) {
+        if (manyHeaders || USUAL_HEADERS_COUNT == UWS_HTTP_MAX_HEADERS_COUNT) {
+            return false;
+        }
+        manyHeaders.reset(new Header[UWS_HTTP_MAX_HEADERS_COUNT + 2]);
+        next = std::copy(headers, next, manyHeaders.get());
+        headers = manyHeaders.get();
+        lastHeader = headers + UWS_HTTP_MAX_HEADERS_COUNT + 1;
+        return true;
+    }
 
 public:
     HttpRequest() {}
@@ -506,7 +528,7 @@ private:
     }
 
     /* End is only used for the proxy parser. The HTTP parser recognizes "\ra" as invalid "\r\n" scan and breaks. */
-    static unsigned int getHeaders(char *postPaddedBuffer, char *end, struct HttpRequest::Header *headers, void *reserved, unsigned int &err) {
+    static unsigned int getHeaders(char *postPaddedBuffer, char *end, HttpRequest *req, void *reserved, unsigned int &err) {
         char *preliminaryKey, *preliminaryValue, *start = postPaddedBuffer;
 
         #ifdef UWS_WITH_PROXY
@@ -536,7 +558,8 @@ private:
          * which is then removed, and our counters to flip due to overflow and we end up with a crash */
 
         /* The request line is different from the field names / field values */
-        if ((char *) 2 > (postPaddedBuffer = consumeRequestLine(postPaddedBuffer, end, headers[0]))) {
+        HttpRequest::Header *headers = req->headers;
+        if ((char *) 2 > (postPaddedBuffer = consumeRequestLine(postPaddedBuffer, end, *headers))) {
             /* Error - invalid request line */
             /* Assuming it is 400 Bad Request */
             err = postPaddedBuffer ? HTTP_ERROR_400_BAD_REQUEST : 0;
@@ -544,7 +567,7 @@ private:
         }
         headers++;
 
-        for (unsigned int i = 1; i < UWS_HTTP_MAX_HEADERS_COUNT - 1; i++) {
+        while (headers != req->lastHeader || req->growHeaders(headers)) {
             /* Lower case and consume the field name */
             preliminaryKey = postPaddedBuffer;
 #ifdef UWS_HTTP_USE_SSE2
@@ -564,7 +587,7 @@ private:
                     return 0;
                 }
                 /* A request without any header, as HTTP 1.0 may have it */
-                if (i == 1 && preliminaryKey == postPaddedBuffer && postPaddedBuffer[0] == '\r' && (postPaddedBuffer[1] == '\n' || postPaddedBuffer + 1 == end)) {
+                if (headers == req->headers + 1 && preliminaryKey == postPaddedBuffer && postPaddedBuffer[0] == '\r' && (postPaddedBuffer[1] == '\n' || postPaddedBuffer + 1 == end)) {
                     headers->key = std::string_view(nullptr, 0);
                     return postPaddedBuffer[1] == '\n' ? (unsigned int) ((postPaddedBuffer + 2) - start) : 0;
                 }
@@ -635,7 +658,7 @@ private:
             }
         }
         /* We ran out of header space, too large request */
-        err = HTTP_ERROR_400_BAD_REQUEST;//HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
+        err = HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
         return 0;
     }
 
@@ -727,7 +750,7 @@ private:
         data[length + 1] = 'a'; /* Anything that is not \n, to trigger "invalid request" */
         req->receivedEnd = data + length;
 
-        for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req->headers, reserved, err)); ) {
+        for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req, reserved, err)); ) {
             data += consumed;
             length -= consumed;
             consumedTotal += consumed;
@@ -735,7 +758,7 @@ private:
 
             /* Even if we could parse it, check for length here as well */
             if (consumed > MAX_FALLBACK_SIZE) {
-                return {HTTP_ERROR_400_BAD_REQUEST /*HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE*/, FULLPTR};
+                return {HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE, FULLPTR};
             }
 
             /* Store HTTP version (ancient 1.0 or 1.1), the last character of " HTTP/1.1" behind the target */
@@ -744,18 +767,14 @@ private:
             /* Fill the filter of getHeader, and pick up the three headers the parser itself needs on
              * the way (the first of each name, which is what getHeader would return) */
             HeaderLookupFilter lookupFilter;
-            /* The bloom filter only decides whether a Host header counts as repeated, so it only ever
-             * needs the names in front of the first one */
-            BloomFilter bf;
             std::string_view hostString(nullptr, 0), transferEncodingString(nullptr, 0), contentLengthString(nullptr, 0);
             for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
                 lookupFilter.add(h->key);
                 switch (h->key.length()) {
                 case 4:
                     if (!memcmp(h->key.data(), "host", 4)) {
-                        /* Host header is not allowed twice. Any hit of the bloom filter counts as before (also
-                         * a false positive from the names in front); a second Host always hits on the first */
-                        if (hostString.data() || bf.mightHave(h->key)) [[unlikely]] {
+                        /* Host header is not allowed twice */
+                        if (hostString.data()) [[unlikely]] {
                             return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                         }
                         hostString = h->value;
@@ -771,9 +790,6 @@ private:
                         transferEncodingString = h->value;
                     }
                     break;
-                }
-                if (!hostString.data()) {
-                    bf.add(h->key);
                 }
             }
             req->bf = lookupFilter;
@@ -943,7 +959,7 @@ public:
 
             } else {
                 if (head.length() == MAX_FALLBACK_SIZE) {
-                    return {HTTP_ERROR_400_BAD_REQUEST /*HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE*/, FULLPTR};
+                    return {HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE, FULLPTR};
                 }
                 fallback = std::move(head);
                 return {0, user};
@@ -965,7 +981,7 @@ public:
             if (length < MAX_FALLBACK_SIZE) {
                 fallback.append(data, length);
             } else {
-                return {HTTP_ERROR_400_BAD_REQUEST /*HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE*/, FULLPTR};
+                return {HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE, FULLPTR};
             }
         }
 
