@@ -206,6 +206,19 @@ private:
         return 2;
     }
 
+    /* How deep route() is: a handler that adds or removes routes while it runs must not change the tree,
+     * the handlers (its own among them) and the URL that route() walks. Its changes wait here until then */
+    int routingDepth = 0;
+    std::vector<MoveOnlyFunction<void()>> pendingChanges;
+
+    UWS_ROUTER_NOINLINE void applyPendingChanges() {
+        std::vector<MoveOnlyFunction<void()>> changes = std::move(pendingChanges);
+        pendingChanges.clear();
+        for (MoveOnlyFunction<void()> &change : changes) {
+            change();
+        }
+    }
+
     /* Kept out of route(): inlined there, its loop costs every request registers to save */
     UWS_ROUTER_NOINLINE void indexStaleNodes() {
         for (Node *node : staleNodes) {
@@ -491,6 +504,16 @@ public:
 
     /* Fast path */
     bool route(std::string_view method, std::string_view url) {
+        struct RoutingScope {
+            HttpRouter *router;
+            ~RoutingScope() {
+                if (!--router->routingDepth && !router->pendingChanges.empty()) [[unlikely]] {
+                    router->applyPendingChanges();
+                }
+            }
+        } routingScope = {this};
+        routingDepth++;
+
         /* Reset url parsing cache */
         setUrl(url);
         routeParameters.reset();
@@ -523,13 +546,20 @@ public:
         if (root.children.empty()) [[unlikely]] {
             return false;
         }
-        /* The any node is culled when it has no handlers, and the early tree is not it */
+        /* The any node is culled when it has no handlers: then the last is the tree of another method */
         Node *last = root.children.back().get();
-        return last != earlyNode && executeHandlers(last, 0, userData);
+        return last->name.length() == 1 && last->name[0] == ANY_METHOD_TOKEN[0] && executeHandlers(last, 0, userData);
     }
 
     /* Adds the corresponding entires in matching tree and handler list */
     void add(std::vector<std::string> methods, std::string pattern, MoveOnlyFunction<bool(HttpRouter *)> &&handler, uint32_t priority = MEDIUM_PRIORITY) {
+        if (routingDepth) {
+            pendingChanges.emplace_back([this, methods = std::move(methods), pattern = std::move(pattern), handler = std::move(handler), priority]() mutable {
+                add(std::move(methods), std::move(pattern), std::move(handler), priority);
+            });
+            return;
+        }
+
         /* First remove existing handler */
         remove(methods[0], pattern, priority);
         
@@ -620,6 +650,14 @@ public:
      * Removing a wildcard is done by removing ONE OF the methods the wildcard would match with.
      * Example: If wildcard includes POST, GET, PUT, you can remove ALL THREE by removing GET. */
     bool remove(std::string method, std::string pattern, uint32_t priority) {
+        /* Removed once route() returns: false, as nothing is removed yet */
+        if (routingDepth) {
+            pendingChanges.emplace_back([this, method = std::move(method), pattern = std::move(pattern), priority]() {
+                remove(method, pattern, priority);
+            });
+            return false;
+        }
+
         uint32_t handler = findHandler(method, pattern, priority);
         if (handler == UINT32_MAX) {
             /* Not found or already removed, do nothing */
