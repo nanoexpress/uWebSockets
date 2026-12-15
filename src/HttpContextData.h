@@ -20,6 +20,7 @@
 
 #include "HttpRouter.h"
 
+#include <memory>
 #include <vector>
 #include "MoveOnlyFunction.h"
 
@@ -47,6 +48,9 @@ private:
 
     /* This is the default router for default SNI or non-SSL */
     HttpRouter<RouterData> router;
+
+    /* The routers of removed server names: a connection made under such a name is routed by its router until it closes */
+    std::vector<std::unique_ptr<HttpRouter<RouterData>>> removedRouters;
     void *upgradedWebSocket = nullptr;
     bool isParsingHttp = false;
 
