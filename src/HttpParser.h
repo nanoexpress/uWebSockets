@@ -439,15 +439,16 @@ private:
             data = findTargetEnd(data, end);
             /* Now we stand on space */
             header.value = {start, (size_t) (data - start)};
-            /* Check that the following is http 1.1 */
+            /* Check that the following is http 1.1, or 1.0 */
             if (data + 11 >= end) {
                 /* Whatever we have must be part of the version string */
-                if (memcmp(" HTTP/1.1\r\n", data, std::min<unsigned int>(11, (unsigned int) (end - data))) == 0) {
+                size_t length = (size_t) std::min<unsigned int>(11, (unsigned int) (end - data));
+                if (memcmp(" HTTP/1.1\r\n", data, length) == 0 || memcmp(" HTTP/1.0\r\n", data, length) == 0) {
                     return nullptr;
                 }
                 return (char *) 0x1;
             }
-            if (memcmp(" HTTP/1.1\r\n", data, 11) == 0) {
+            if (memcmp(" HTTP/1.1\r\n", data, 11) == 0 || memcmp(" HTTP/1.0\r\n", data, 11) == 0) {
                 return data + 11;
             }
             /* If we stand at the post padded CR, we have fragmented input so try again later */
@@ -561,6 +562,11 @@ private:
                 /* If we stand at the end, we are fragmented */
                 if (postPaddedBuffer == end) {
                     return 0;
+                }
+                /* A request without any header, as HTTP 1.0 may have it */
+                if (i == 1 && preliminaryKey == postPaddedBuffer && postPaddedBuffer[0] == '\r' && (postPaddedBuffer[1] == '\n' || postPaddedBuffer + 1 == end)) {
+                    headers->key = std::string_view(nullptr, 0);
+                    return postPaddedBuffer[1] == '\n' ? (unsigned int) ((postPaddedBuffer + 2) - start) : 0;
                 }
                 /* Error: invalid chars in field name */
                 err = HTTP_ERROR_400_BAD_REQUEST;
@@ -732,8 +738,8 @@ private:
                 return {HTTP_ERROR_400_BAD_REQUEST /*HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE*/, FULLPTR};
             }
 
-            /* Store HTTP version (ancient 1.0 or 1.1) */
-            req->ancientHttp = false;
+            /* Store HTTP version (ancient 1.0 or 1.1), the last character of " HTTP/1.1" behind the target */
+            req->ancientHttp = req->headers->value.data()[req->headers->value.length() + 8] == '0';
 
             /* Fill the filter of getHeader, and pick up the three headers the parser itself needs on
              * the way (the first of each name, which is what getHeader would return) */
@@ -772,8 +778,8 @@ private:
             }
             req->bf = lookupFilter;
 
-            /* Break if no host header or empty string */
-            if (!hostString.length()) {
+            /* Break if no host header or empty string. HTTP 1.0 may come without */
+            if (!hostString.length() && !(req->ancientHttp && !hostString.data())) {
                 return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
             }
 

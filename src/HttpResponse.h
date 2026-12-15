@@ -72,7 +72,12 @@ private:
 
         if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_WRITE_CALLED)) {
             writeMark();
-            writeHeader("Transfer-Encoding", "chunked");
+            /* An HTTP 1.0 client does not know chunks, the end of the connection is the end of its body */
+            if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
+                writeAncientConnection(false);
+            } else {
+                writeHeader("Transfer-Encoding", "chunked");
+            }
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
 
             /* Start of the body */
@@ -80,10 +85,32 @@ private:
         }
     }
 
+    /* An HTTP 1.0 client that asked to keep the connection waits to be told that it is kept, for which the
+     * length of the body has to be known. The timeout is the shortest there is, HTTP_TIMEOUT_S comes out
+     * as 8 to 12 seconds, and what Node.js says */
+    void writeAncientConnection(bool keep) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
+            return;
+        }
+        if (keep) {
+            writeHeader("Connection", "keep-alive");
+            writeHeader("Keep-Alive", "timeout=5");
+        } else {
+            writeHeader("Connection", "close");
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+        }
+    }
+
     /* Emit one complete chunk: chunk-size CRLF chunk-data CRLF.
      * Super::write reports failed=true for backpressure even when all bytes
      * were queued, so the trailer must still be written. */
     bool writeChunk(std::string_view data) {
+        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
+            return !Super::write(data.data(), (int) data.length()).second;
+        }
+
         /* Common case: the whole chunk goes into the cork buffer in one piece */
         char buf[16];
         size_t hexLength = (size_t) utils::u32toaHex((unsigned int) data.length(), buf);
@@ -169,7 +196,9 @@ private:
             }
 
             /* Terminating 0 chunk */
-            Super::write("0\r\n\r\n", 5);
+            if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT)) {
+                Super::write("0\r\n\r\n", 5);
+            }
 
             markDone();
 
@@ -198,6 +227,10 @@ private:
             if (!(httpResponseData->state & HttpResponseData<SSL>::HTTP_END_CALLED)) {
                 /* Write mark, this propagates to WebSockets too */
                 writeMark();
+
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
+                    writeAncientConnection(allowContentLength);
+                }
 
                 /* WebSocket upgrades does not allow content-length */
                 if (allowContentLength) {
@@ -442,9 +475,11 @@ public:
     /* Note: Headers are not checked in regards to timeout.
      * We only check when you actively push data or end the request */
 
-    /* Write 100 Continue, can be done any amount of times */
+    /* Write 100 Continue, can be done any amount of times. An HTTP 1.0 client is not sent any 1xx (RFC 9110 15.2) */
     HttpResponse *writeContinue() {
-        Super::write("HTTP/1.1 100 Continue\r\n\r\n", 25);
+        if (!(getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_ANCIENT)) {
+            Super::write("HTTP/1.1 100 Continue\r\n\r\n", 25);
+        }
         return this;
     }
 
@@ -452,7 +487,7 @@ public:
      * status, as "103 Early Hints", and header lines as writeHeaderLines takes them. Any number of them,
      * while nothing of the response itself is written: nothing is written after that */
     HttpResponse *writeInterim(std::string_view status, std::string_view lines = {}) {
-        if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED) {
+        if (getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_ANCIENT)) {
             return this;
         }
         Super::write("HTTP/1.1 ", 9);
@@ -617,8 +652,8 @@ public:
         return this;
     }
 
-    /* Whether the connection is closed once this response is sent: the request asked for it (an
-     * HTTP/1.0 request, or Connection: close), or end or closeConnectionAfterResponse was told to */
+    /* Whether the connection is closed once this response is sent: the request asked for it (an HTTP/1.0
+     * request without Connection: keep-alive, or Connection: close), or end or closeConnectionAfterResponse was told to */
     bool closesConnection() {
         return getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
     }

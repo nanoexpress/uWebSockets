@@ -462,6 +462,14 @@ int main() {
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\nhello"
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 1\r\n\r\nb", false);
 
+        /* HTTP/1.0: no chunks, the connection closes unless keep-alive was asked and the length is known */
+        expectExchange(port, "GET /text HTTP/1.0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\nhello", true);
+        expectExchange(port, "GET /text HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nContent-Length: 5\r\n\r\nhello", false);
+        expectExchange(port, "GET /write-end HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nuWebSockets: 20\r\nConnection: close\r\n\r\nfoo", true);
+
         loop->defer([&app]() {
             app.close();
         });

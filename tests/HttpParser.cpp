@@ -18,6 +18,8 @@ struct Parsed {
     int ends = 0;
     void *returned = nullptr;
     unsigned int err = 0;
+    bool ancient = false;
+    std::string url;
 
     bool accepted() {
         return returned == (void *) 13;
@@ -32,6 +34,8 @@ static Parsed parse(std::vector<std::string> reads, void *atEnd = nullptr) {
         read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
         auto [err, returned] = parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&parsed](void *s, uWS::HttpRequest *req) -> void * {
             parsed.requests++;
+            parsed.ancient = req->isAncient();
+            parsed.url = req->getUrl();
             return s;
         }, [&parsed, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
             if (remaining) {
@@ -263,6 +267,17 @@ int main() {
     std::string second = "GET /b HTTP/1.1\r\nHost: a\r\n\r\n";
     Parsed paused = parse({"GET /a HTTP/1.1\r\nHost: a\r\n\r\n" + second}, uWS::PAUSEPTR);
     require(paused.requests == 1 && paused.returned == uWS::PAUSEPTR && paused.err == second.length(), "PAUSEPTR at the end of a request");
+
+    /* HTTP/1.0 needs no Host and may come without any header, in any pieces */
+    for (std::string request : {"GET /a HTTP/1.0\r\n\r\n", "GET /a HTTP/1.0\r\nX: y\r\n\r\n"}) {
+        for (size_t at = 1; at < request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.accepted() && parsed.requests == 1 && parsed.ancient && parsed.url == "/a", request + " cut at " + std::to_string(at));
+        }
+    }
+    require(!parse({"GET / HTTP/1.1\r\nHost: a\r\n\r\n"}).ancient, "HTTP/1.1 is not ancient");
+    require(!parse({"GET / HTTP/1.0\r\nHost\r\n\r\n"}).accepted(), "HTTP/1.0 with a field line without a colon");
+    require(!parse({"GET / HTTP/1.1\r\n\r\n"}).accepted(), "HTTP/1.1 without Host");
 
     std::cout << "ALL PARSER CASES DONE" << std::endl;
 }

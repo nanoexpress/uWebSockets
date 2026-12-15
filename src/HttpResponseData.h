@@ -106,7 +106,8 @@ private:
         HTTP_END_CALLED = 4, // used
         HTTP_RESPONSE_PENDING = 8, // used
         HTTP_CONNECTION_CLOSE = 16, // used
-        HTTP_WITHOUT_DATE = 32 // used
+        HTTP_WITHOUT_DATE = 32, // used
+        HTTP_ANCIENT = 64 // used, the request was HTTP 1.0
     };
 
     /* Per socket event handlers */

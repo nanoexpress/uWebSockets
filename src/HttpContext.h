@@ -71,6 +71,26 @@ private:
         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
     }
 
+    /* Whether this is in a comma separated list of tokens (RFC 9110 5.6.1), in any case. Give it in lower case */
+    static bool hasToken(std::string_view list, std::string_view token) {
+        while (list.length()) {
+            std::string_view item = list.substr(0, list.find(','));
+            list.remove_prefix(std::min(item.length() + 1, list.length()));
+            while (item.length() && (item.front() == ' ' || item.front() == '\t')) {
+                item.remove_prefix(1);
+            }
+            while (item.length() && (item.back() == ' ' || item.back() == '\t')) {
+                item.remove_suffix(1);
+            }
+            if (item.length() == token.length() && std::equal(item.begin(), item.end(), token.begin(), [](char a, char b) {
+                return a == b || (a >= 'A' && a <= 'Z' && (a | 32) == b);
+            })) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /* Stop reading the socket while it holds more than the head of a request: TCP then holds the client back */
     static void throttleHeld(us_socket_t *s) {
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
@@ -192,8 +212,15 @@ private:
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
 
-                /* Mark this response as connectionClose if ancient or connection: close */
-                if (httpRequest->isAncient() || httpRequest->getHeader("connection").length() == 5) {
+                /* Mark this response as connectionClose if connection: close, or if ancient without connection: keep-alive.
+                 * Whoever forwarded an ancient message with a transfer-encoding may not have known of it, so that what
+                 * follows may not be a request of the client: the connection is closed after it (RFC 9112 6.1) */
+                if (httpRequest->isAncient()) {
+                    httpResponseData->state |= HttpResponseData<SSL>::HTTP_ANCIENT;
+                    if (!hasToken(httpRequest->getHeader("connection"), "keep-alive") || httpRequest->getHeader("transfer-encoding").data()) {
+                        httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+                    }
+                } else if (httpRequest->getHeader("connection").length() == 5) {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
                 }
 
