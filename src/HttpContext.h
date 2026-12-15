@@ -310,6 +310,11 @@ private:
                      * requests on the same socket won't trigger any previously registered behavior */
                     if (maxRemainingBodyLength == 0) {
                         httpResponseData->inStream = nullptr;
+
+                        /* Nor is there anybody to resume after the response: the next request is read */
+                        if (((HttpResponse<SSL> *) user)->hasResponded()) {
+                            ((HttpResponse<SSL> *) user)->resume();
+                        }
                     }
                 }
 
@@ -486,7 +491,7 @@ private:
 
             /* Expect another writable event, or another request within the timeout, unless it is the application that
              * goes on */
-            asyncSocket->timeout(drained && httpResponseData->isPaused() ? 0 : HTTP_IDLE_TIMEOUT_S);
+            asyncSocket->timeout(drained && httpResponseData->isPaused() ? ((HttpResponse<SSL> *) s)->pauseTimeout() : HTTP_IDLE_TIMEOUT_S);
 
             /* Should we close this connection after a response - and is this response really done? */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {

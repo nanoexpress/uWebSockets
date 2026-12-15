@@ -374,6 +374,49 @@ static void expectUpload(int port, const char *path, size_t length, std::string_
     std::cout << "OK " << path << " (" << sentBeforeReading << " of " << bytes.length() << " bytes taken while no answer was read)" << std::endl;
 }
 
+/* Sends an upload that is answered first and paused at its end, and then, when all of that is over, another request */
+static void expectNextAfterPause(int port) {
+    int fd = (int) ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t) port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    timeval tv{};
+    tv.tv_sec = 3;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    if (::connect(fd, (sockaddr *) &addr, sizeof(addr)) != 0) {
+        std::cerr << "connect failed: " << std::strerror(errno) << std::endl;
+        std::abort();
+    }
+    std::string response;
+    char buf[1024];
+    for (std::string_view bytes : {"POST /answered HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc", "GET /text HTTP/1.0\r\n\r\n"}) {
+        ::send(fd, bytes.data(), bytes.length(), MSG_NOSIGNAL);
+        usleep(100000);
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        response.append(buf, (size_t) std::max<ssize_t>(0, n));
+    }
+    ::close(fd);
+    if (response.find("answered") == std::string::npos || response.find("hello") == std::string::npos) {
+        std::cerr << "/answered, and a request after the pause at its end:" << std::endl;
+        dump(response);
+        std::abort();
+    }
+    std::cout << "OK a request after an upload that was paused at its end" << std::endl;
+}
+
+/* Resumes a few iterations of the loop later: without a pause, data would come in each of them */
+static void resumeLater(uWS::Loop *loop, uWS::HttpResponse<false> *res, std::shared_ptr<size_t> held, int iterations = 8) {
+    loop->defer([=]() {
+        if (iterations) {
+            resumeLater(loop, res, held, iterations - 1);
+        } else {
+            *held = 0;
+            res->resume();
+        }
+    });
+}
+
 /* An open file with this content, which has no name any more */
 static int makeFile(const std::string &content) {
     int fd = ::open("HttpResponse.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
@@ -550,6 +593,18 @@ int main() {
                 res->resume();
             }
             return true;
+        });
+    }).post("/answered", [&](auto *res, auto * /*req*/) {
+        /* The upload comes after the answer, and is held back. Nobody resumes after its last chunk */
+        res->end("answered");
+        auto held = std::make_shared<size_t>(0);
+        res->onData([res, held, loop, &mostWaiting](std::string_view data, bool isLast) {
+            *held += data.length();
+            mostWaiting = std::max(mostWaiting.load(), *held);
+            res->pause();
+            if (!isLast) {
+                resumeLater(loop, res, held);
+            }
         });
     }).post("/file-and-pause", [&](auto *res, auto * /*req*/) {
         /* The file goes out while the upload is held back */
@@ -742,13 +797,14 @@ int main() {
         }
 
         /* A pause stops the reading alone, at once, until resume() */
-        for (auto [path, expectedBody] : {std::pair{"/echo", std::string_view()}, std::pair{"/file-and-pause", std::string_view(content)}}) {
+        for (auto [path, expectedBody] : {std::pair{"/echo", std::string_view()}, std::pair{"/file-and-pause", std::string_view(content)}, std::pair{"/answered", std::string_view("answered")}}) {
             expectUpload(port, path, 64 * 1024 * 1024, expectedBody);
             if (mostWaiting.load() > 4 * LIBUS_RECV_BUFFER_LENGTH) {
                 std::cerr << path << ": " << mostWaiting.load() << " bytes came in spite of the pause" << std::endl;
                 std::abort();
             }
         }
+        expectNextAfterPause(port);
 
         loop->defer([&app]() {
             app.close();
