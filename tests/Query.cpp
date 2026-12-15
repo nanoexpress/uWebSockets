@@ -59,6 +59,12 @@ int main() {
     }
 
     {
+        /* What is not hex decodes to the same on every target, also where char is unsigned (Linux on arm64) */
+        std::string buf = "?a=%\xff\xff";
+        assert(uWS::getDecodedQueryValue("a", (char *) buf.data()) == "\xbf");
+    }
+
+    {
         std::string buf = "?a=1&flag";
         assert(uWS::getDecodedQueryValue("flag", (char *) buf.data()).data() == uWS::UWS_VALUELESS_QUERY);
     }
