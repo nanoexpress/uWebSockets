@@ -315,6 +315,7 @@ int main() {
     uWS::Loop *loop = uWS::Loop::get();
     int port = 0;
     std::atomic<bool> backpressureWritten{false};
+    std::atomic<int> bigServed{0};
     constexpr int chunkSize = 64 * 1024;
     constexpr int maxFillChunks = 512;
 
@@ -419,6 +420,9 @@ int main() {
     }).get("/no-content", [](auto *res, auto * /*req*/) {
         res->writeStatus("204 No Content");
         res->end("ignored");
+    }).get("/big", [&bigServed](auto *res, auto * /*req*/) {
+        bigServed++;
+        res->end(std::string(5000, 'x'));
     }).listen(0, [&](us_listen_socket_t *listenSocket) {
         if (!listenSocket) {
             std::cerr << "Failed to listen" << std::endl;
@@ -432,7 +436,7 @@ int main() {
         return 1;
     }
 
-    std::thread client([loop, &app, port, &backpressureWritten]() {
+    std::thread client([loop, &app, port, &backpressureWritten, &bigServed]() {
         expectChunked(port, "/write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-end", "0\r\n\r\n");
@@ -481,6 +485,43 @@ int main() {
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\n"
             "HTTP/1.1 204 No Content\r\nuWebSockets: 20\r\n\r\n"
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nuWebSockets: 20\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false);
+
+        /* A client that pipelines requests and reads no answer: each waits for the answer in front of it to be sent */
+        {
+            int requests = 40000;
+            std::string pipelined;
+            for (int i = 0; i < requests; i++) {
+                pipelined += "GET /big HTTP/1.1\r\nHost: a\r\n\r\n";
+            }
+            int fd = (int) ::socket(AF_INET, SOCK_STREAM, 0);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons((uint16_t) port);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            timeval tv{};
+            tv.tv_sec = 1;
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            if (::connect(fd, (sockaddr *) &addr, sizeof(addr)) != 0) {
+                std::cerr << "connect failed: " << std::strerror(errno) << std::endl;
+                std::abort();
+            }
+            for (size_t sent = 0; sent < pipelined.size(); ) {
+                ssize_t n = ::send(fd, pipelined.data() + sent, pipelined.size() - sent, 0);
+                if (n <= 0) {
+                    break;
+                }
+                sent += (size_t) n;
+            }
+            for (int last = -1; last != bigServed.load(); usleep(200000)) {
+                last = bigServed.load();
+            }
+            ::close(fd);
+            if (bigServed.load() >= requests / 4) {
+                std::cerr << bigServed.load() << " of " << requests << " pipelined requests answered without being read" << std::endl;
+                std::abort();
+            }
+            std::cout << "OK " << bigServed.load() << " of " << requests << " unread answers" << std::endl;
+        }
 
         loop->defer([&app]() {
             app.close();

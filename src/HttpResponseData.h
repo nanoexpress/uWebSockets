@@ -45,10 +45,10 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
     }
 
-    /* Whether another request can be handled: the last one is responded to and did not ask for the connection to
-     * be closed */
+    /* Whether another request can be handled: the last one is responded to, all of its response has left
+     * for the kernel, and it did not ask for the connection to be closed */
     bool isReadyForRequest() {
-        return !(state & (HTTP_RESPONSE_PENDING | HTTP_CONNECTION_CLOSE));
+        return !(state & (HTTP_RESPONSE_PENDING | HTTP_CONNECTION_CLOSE)) && !this->buffer.totalLength();
     }
 
     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
