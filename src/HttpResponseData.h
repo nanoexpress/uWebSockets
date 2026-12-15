@@ -52,6 +52,12 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         return !(state & (HTTP_RESPONSE_PENDING | HTTP_CONNECTION_CLOSE)) && !this->buffer.totalLength();
     }
 
+    /* Whether the connection can be closed with nothing lost: all it asked for is answered, and it has not begun to ask
+     * for more. One that has not asked for anything yet is not idle: its first request may be on the way */
+    bool isIdle() {
+        return state && isReadyForRequest() && !held && !isStreamingBody() && !hasPartialHead();
+    }
+
     /* Caller of onWritable. It is possible onWritable calls markDone so we need to borrow it.
      * It is also possible user code sets a new onWritable while running user registered onWritable. */
     bool callOnWritable(uintmax_t offset) {

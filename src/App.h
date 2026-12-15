@@ -148,6 +148,11 @@ public:
         return us_socket_context_get_native_handle(SSL, (struct us_socket_context_t *) httpContext);
     }
 
+    /* Returns the socket context of the HTTP connections. WebSockets are in contexts of their own */
+    struct us_socket_context_t *getHttpContext() {
+        return (struct us_socket_context_t *) httpContext;
+    }
+
     /* Attaches a "filter" function to track socket connections/disconnections */
     TemplatedApp &&filter(MoveOnlyFunction<void(HttpResponse<SSL> *, int)> &&filterHandler) {
         httpContext->filter(std::move(filterHandler));

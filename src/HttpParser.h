@@ -924,6 +924,11 @@ public:
         return remainingStreamingBytes;
     }
 
+    /* Whether a request has begun to come in, with less than its whole head */
+    bool hasPartialHead() {
+        return fallback.length();
+    }
+
     /* Returns [0, user], or [0, what a handler returned in place of it], or [how much at the end of data was not parsed, pauseptr],
      * or [error, fullptr] */
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
