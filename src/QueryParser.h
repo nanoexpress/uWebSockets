@@ -38,7 +38,7 @@ namespace uWS {
     inline constexpr auto queryHexTable = [] {
         struct { unsigned char value[256]; unsigned char operator[](unsigned char c) const { return value[c]; } } table = {};
         for (int c = 0; c < 256; c++) {
-            int hex = (char) c - '0';
+            int hex = (signed char) c - '0';
             if (hex > 9) {
                 hex &= 223;
                 hex -= 7;
