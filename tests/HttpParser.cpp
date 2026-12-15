@@ -5,6 +5,12 @@
 
 #include "../src/HttpParser.h"
 
+/* The PROXY parser, which the parser above is built without */
+#undef UWS_PROXY_PARSER_H
+#define UWS_WITH_PROXY
+#include "../src/ProxyParser.h"
+#undef UWS_WITH_PROXY
+
 static void require(bool ok, const std::string &what) {
     if (!ok) {
         std::cerr << "Failed: " << what << std::endl;
@@ -347,6 +353,25 @@ int main() {
     for (std::string framing : {"Content-Length: 5\r\nContent-Length: 5\r\n\r\nhello", "Transfer-Encoding: gzip, ,\tChunked \r\n\r\n5\r\nhello\r\n0\r\n\r\n"}) {
         Parsed parsed = parse({"POST / HTTP/1.1\r\nHost: a\r\n" + framing + "GET / HTTP/1.1\r\nHost: a\r\n\r\n"});
         require(parsed.accepted() && parsed.requests == 2 && parsed.ends == 2, framing);
+    }
+
+    /* RFC 9112 2.2: empty lines in front of a request line are skipped, in any pieces */
+    for (std::string request : {"\r\nGET /a HTTP/1.1\r\nHost: a\r\n\r\n", "\r\n\r\nGET /a HTTP/1.1\r\nHost: a\r\n\r\n"}) {
+        for (size_t at = 1; at <= request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.accepted() && parsed.requests == 1 && parsed.url == "/a", "empty lines before a request line, cut at " + std::to_string(at));
+        }
+    }
+    require(parse({"GET /a HTTP/1.1\r\nHost: a\r\n\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n"}).requests == 2, "an empty line between two requests");
+
+    /* With PROXY on, empty lines in front of a request line are HTTP, though they start as its signature does */
+    for (std::string text : {"\r\n\r\nGET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "\r\n\r\nG", "\r\nGET /a HTTP/1.1\r\n\r\n", "GE"}) {
+        uWS::ProxyParser proxyParser;
+        require(proxyParser.parse(text) == std::pair<bool, unsigned int>{true, 0}, "PROXY: " + std::to_string(text.length()) + " bytes of HTTP taken for PROXY");
+    }
+    for (std::string text : {std::string("\r\n"), std::string("\r\n\r\n"), std::string("\r\n\r\n\0\r\nQU", 9)}) {
+        uWS::ProxyParser proxyParser;
+        require(proxyParser.parse(text) == std::pair<bool, unsigned int>{false, 0}, "PROXY: the start of its signature (" + std::to_string(text.length()) + " bytes) not waited for");
     }
 
     std::cout << "ALL PARSER CASES DONE" << std::endl;

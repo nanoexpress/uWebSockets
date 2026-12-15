@@ -114,13 +114,9 @@ public:
     /* Returns [done, consumed] where done = false on failure */
     std::pair<bool, unsigned int> parse(std::string_view data) {
 
-        /* We require at least four bytes to determine protocol */
-        if (data.length() < 4) {
-            return {false, 0};
-        }
-
-        /* HTTP can never start with "\r\n\r\n", but PROXY always does */
-        if (memcmp(data.data(), "\r\n\r\n", 4)) {
+        /* PROXY always starts with its signature, HTTP never does: as soon as what came differs from it, this
+         * is HTTP. Empty lines in front of a request line (RFC 9112 2.2) start as the signature does */
+        if (memcmp(data.data(), "\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A", std::min<size_t>(data.length(), 12))) {
             /* This is HTTP, so be done */
             return {true, 0};
         }

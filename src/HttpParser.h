@@ -597,6 +597,11 @@ private:
          * for PROXY means we can end up succeeding, yet leaving bytes in the fallback buffer
          * which is then removed, and our counters to flip due to overflow and we end up with a crash */
 
+        /* RFC 9112 2.2: empty lines in front of the request line are skipped. The fence ends a run of them */
+        while (postPaddedBuffer[0] == '\r' && postPaddedBuffer[1] == '\n') {
+            postPaddedBuffer += 2;
+        }
+
         /* The request line is different from the field names / field values */
         HttpRequest::Header *headers = req->headers;
         if ((char *) 2 > (postPaddedBuffer = consumeRequestLine(postPaddedBuffer, end, *headers))) {
