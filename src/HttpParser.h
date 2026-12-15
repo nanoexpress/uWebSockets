@@ -224,17 +224,10 @@ public:
         }
         uint64_t length = 0;
         std::string_view contentLength = getHeader("content-length");
-        if (contentLength.data()) {
-            /* One that the parser refuses once the handler returned has no body */
-            if (!contentLength.length() || contentLength.length() > 18 || !areIdentical("content-length", contentLength)) {
-                return std::nullopt;
-            }
-            for (char c : contentLength) {
-                if (c < '0' || c > '9') {
-                    return std::nullopt;
-                }
-                length = length * 10 + (uint64_t) (c - '0');
-            }
+        /* The parser checked the framing before the handler: a Content-Length here is digits, the same in every
+         * field that has it, of a value that fits */
+        for (char c : contentLength) {
+            length = length * 10 + (uint64_t) (c - '0');
         }
         if ((uint64_t) (receivedEnd - bodyStart) < length) {
             return std::nullopt;
@@ -488,12 +481,20 @@ private:
     static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header) {
         /* Scan until single SP, assume next is / (origin request) */
         char *start = data;
-        /* This catches the post padded CR and fails. A byte above 127 ends the method, whether or not char is signed */
-        while ((signed char) data[0] > 32) data++;
+        /* The method is a token (RFC 9110 9.1): this stops at any other byte, also at the post padded CR */
+        static constexpr struct TokenBytes {
+            bool is[256] = {};
+            constexpr TokenBytes() {
+                for (unsigned char c : std::string_view("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")) {
+                    is[c] = true;
+                }
+            }
+        } token;
+        while (token.is[(unsigned char) data[0]]) data++;
         if (&data[1] == end) [[unlikely]] {
             return nullptr;
         }
-        if (data[0] == 32 && (data[1] == '/' || isOtherTarget({start, (size_t) (data - start)}, data + 1, end))) [[likely]] {
+        if (data[0] == 32 && data != start && (data[1] == '/' || isOtherTarget({start, (size_t) (data - start)}, data + 1, end))) [[likely]] {
             header.key = {start, (size_t) (data - start)};
             data++;
             /* Scan for less than 33 (catches post padded CR and fails) or more than 126 (not ASCII, fails) */
@@ -527,7 +528,7 @@ private:
         return (char *) 0x1;
     }
 
-    /* RFC 9110: 5.5 Field Values (TLDR; anything above 31 is allowed; htab (9) is also allowed)
+    /* RFC 9110: 5.5 Field Values (TLDR; anything above 31 but DEL (127) is allowed; htab (9) is also allowed)
      * Field values are usually constrained to the range of US-ASCII characters [...]
      * Field values containing CR, LF, or NUL characters are invalid and dangerous [...]
      * Field values containing other CTL characters are also invalid. */
@@ -536,7 +537,7 @@ private:
         /* 32 bytes per round */
         for (; end - p >= 24; p += 32) {
             __m256i chunk = _mm256_loadu_si256((const __m256i *) p);
-            unsigned int stop = (unsigned int) _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(chunk, _mm256_set1_epi8(31)), chunk));
+            unsigned int stop = (unsigned int) _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(_mm256_min_epu8(chunk, _mm256_set1_epi8(31)), chunk), _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(127))));
             if (stop) {
                 return (void *)(p + __builtin_ctz(stop));
             }
@@ -545,7 +546,7 @@ private:
 #ifdef UWS_HTTP_USE_SSE2
         for (; end - p >= 8; p += 16) {
             __m128i chunk = _mm_loadu_si128((const __m128i *) p);
-            unsigned int stop = (unsigned int) _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(31)), chunk));
+            unsigned int stop = (unsigned int) _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(_mm_min_epu8(chunk, _mm_set1_epi8(31)), chunk), _mm_cmpeq_epi8(chunk, _mm_set1_epi8(127))));
             if (stop) {
                 return (void *)(p + __builtin_ctz(stop));
             }
@@ -555,12 +556,12 @@ private:
             uint64_t word;
             memcpy(&word, p, sizeof(uint64_t));
 #ifdef UWS_HTTP_SWAR_CTZ
-            if (uint64_t m = hasLess(word, 32)) {
+            if (uint64_t m = hasLess(word, 32) | hasLess(word ^ (~0ULL / 255 * 127), 1)) {
                 return (void *) (p + (__builtin_ctzll(m) >> 3));
             }
 #else
-            if (hasLess(word, 32)) {
-                while (*(unsigned char *)p > 31) p++;
+            if (hasLess(word, 32) | hasLess(word ^ (~0ULL / 255 * 127), 1)) {
+                while (*(unsigned char *)p > 31 && *(unsigned char *)p != 127) p++;
                 return (void *)p;
             }
 #endif

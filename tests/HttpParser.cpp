@@ -364,6 +364,39 @@ int main() {
     }
     require(parse({"GET /a HTTP/1.1\r\nHost: a\r\n\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n"}).requests == 2, "an empty line between two requests");
 
+    /* The method is a token (RFC 9110 9.1), and DEL is in no field value (RFC 9110 5.5), also where the value is
+     * scanned many bytes at a time */
+    for (std::string request : {std::string("G(T / HTTP/1.1\r\nHost: a\r\n\r\n"), std::string(" / HTTP/1.1\r\nHost: a\r\n\r\n"),
+                                std::string("GE\x7f" "T / HTTP/1.1\r\nHost: a\r\n\r\n"), std::string("GET / HTTP/1.1\r\nHost: a\r\nX: a\x7f" "b\r\n\r\n"),
+                                "GET / HTTP/1.1\r\nHost: a\r\nX: " + std::string(40, 'a') + "\x7f\r\n\r\n"}) {
+        require(!parse({request}).accepted(), "taken: " + request);
+    }
+    for (std::string method : {"M-SEARCH", "X.Y~Z", "get"}) {
+        std::string request = method + " / HTTP/1.1\r\nHost: a\r\nX: caf\xc3\xa9 " + std::string(40, 'a') + "\r\n\r\n";
+        for (size_t at = 1; at <= request.length(); at++) {
+            require(parse(cut(request, at)).accepted(), "not taken: " + method + " cut at " + std::to_string(at));
+        }
+    }
+
+    /* getBody() of a request with a Content-Length, which the parser checked before the handler */
+    for (auto [reads, expected] : {std::pair{std::vector<std::string>{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 005\r\n\r\nhello"}, "hello"},
+                                   std::pair{std::vector<std::string>{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhe"}, "none"}}) {
+        std::string body;
+        uWS::HttpParser parser;
+        for (std::string read : reads) {
+            unsigned int length = (unsigned int) read.size();
+            read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
+            parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&body](void *s, uWS::HttpRequest *req) -> void * {
+                std::optional<std::string_view> whole = req->getBody();
+                body = whole ? std::string(*whole) : "none";
+                return s;
+            }, [](void *s, std::string_view, uint64_t) -> void * {
+                return s;
+            });
+        }
+        require(body == expected, "getBody() gave " + body);
+    }
+
     /* With PROXY on, empty lines in front of a request line are HTTP, though they start as its signature does */
     for (std::string text : {"\r\n\r\nGET /a HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "\r\n\r\nG", "\r\nGET /a HTTP/1.1\r\n\r\n", "GE"}) {
         uWS::ProxyParser proxyParser;
