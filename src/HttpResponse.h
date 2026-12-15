@@ -334,7 +334,8 @@ private:
             /* I need to figure out if this line should rather be simply httpResponseData->offset == data.length() */
             /* No that can't be right, tryEnd with fake length should not complete the response even if the smaller chunk wrote in one go */
             /* Possibly need  to separate endWithoutBody and tryEnd with fake length into two separate calls with a boolean that explicitly marks isHeadOnly */
-            if (httpResponseData->offset == totalSize || !data.length()) {
+            /* An empty chunk of tryEnd (optional) ends nothing: its total is still to come */
+            if (httpResponseData->offset == totalSize || (!data.length() && !optional)) {
                 markDone();
 
                 /* We need to check if we should close this socket here now */
