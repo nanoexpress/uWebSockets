@@ -374,5 +374,13 @@ int main() {
         require(proxyParser.parse(text) == std::pair<bool, unsigned int>{false, 0}, "PROXY: the start of its signature (" + std::to_string(text.length()) + " bytes) not waited for");
     }
 
+    /* A body of length 0 ends also when the head came in two reads, however the 0 is written */
+    for (std::string contentLength : {"0", "00"}) {
+        std::string request = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " + contentLength + "\r\n\r\n";
+        for (size_t at = 1; at <= request.length(); at++) {
+            require(parse(cut(request, at)).ends == 1, "Content-Length: " + contentLength + " cut at " + std::to_string(at));
+        }
+    }
+
     std::cout << "ALL PARSER CASES DONE" << std::endl;
 }
