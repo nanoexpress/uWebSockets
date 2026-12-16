@@ -31,6 +31,11 @@
 
 namespace uWS {
 
+/* What a program keeps for a connection derives from this, see HttpResponse::getConnectionData */
+struct HttpConnectionData {
+    virtual ~HttpConnectionData() = default;
+};
+
 template <bool SSL>
 struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     template <bool> friend struct HttpResponse;
@@ -150,6 +155,8 @@ private:
 
     /* The file that is the body of the response, while it is sent */
     std::unique_ptr<FileTransfer> file;
+
+    std::unique_ptr<HttpConnectionData> connectionData;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;

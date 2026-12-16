@@ -28,6 +28,14 @@
 #include <cstring>
 #include <iostream>
 
+#ifdef _WIN32
+#include <ws2tcpip.h>
+#else
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
 #include "libusockets.h"
 
 #include "LoopData.h"
@@ -105,6 +113,7 @@ private:
      * did in a second try: where reading is stopped, it stays so */
     int writeToSocket(const char *src, int length, int msgMore) {
         int written = us_socket_write(SSL, (us_socket_t *) this, src, length, msgMore);
+        getAsyncSocketData()->bytesSent += (unsigned int) written;
         if (getAsyncSocketData()->readingStoppedBy) [[unlikely]] {
             changePoll(us_poll_events((us_poll_t *) this));
         }
@@ -145,6 +154,10 @@ private:
             });
         }
 #endif
+    }
+
+    void setOption(int level, int name, int value) {
+        setsockopt(us_poll_fd((us_poll_t *) this), level, name, (const char *) &value, sizeof(value));
     }
 
 protected:
@@ -315,6 +328,56 @@ protected:
     unsigned int getRemotePort() {
         int port = us_socket_remote_port(SSL, (us_socket_t *) this);
         return (unsigned int) port;
+    }
+
+    /* Our address, empty on failure */
+    std::string_view getLocalAddressAsText() {
+        struct sockaddr_storage address;
+        socklen_t length = sizeof(address);
+        if (!getsockname(us_poll_fd((us_poll_t *) this), (struct sockaddr *) &address, &length)) {
+            if (address.ss_family == AF_INET) {
+                return addressAsText({(char *) &((struct sockaddr_in *) &address)->sin_addr, 4});
+            }
+            if (address.ss_family == AF_INET6) {
+                return addressAsText({(char *) &((struct sockaddr_in6 *) &address)->sin6_addr, 16});
+            }
+        }
+        return {};
+    }
+
+    /* Our port, or -1 on failure */
+    int getLocalPort() {
+        return us_socket_local_port(SSL, (us_socket_t *) this);
+    }
+
+    void setNoDelay(bool enable) {
+        setOption(IPPROTO_TCP, TCP_NODELAY, enable);
+    }
+
+    /* Probes a client that says nothing, as libuv does: after delay seconds (0: when the system thinks fit) ten times, a
+     * second apart */
+    void setKeepAlive(bool enable, int delay) {
+        setOption(SOL_SOCKET, SO_KEEPALIVE, enable);
+        if (enable && delay > 0) {
+#if defined(TCP_KEEPIDLE)
+            setOption(IPPROTO_TCP, TCP_KEEPIDLE, delay);
+#elif defined(TCP_KEEPALIVE)
+            setOption(IPPROTO_TCP, TCP_KEEPALIVE, delay);
+#endif
+#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
+            setOption(IPPROTO_TCP, TCP_KEEPINTVL, 1);
+            setOption(IPPROTO_TCP, TCP_KEEPCNT, 10);
+#endif
+        }
+    }
+
+    uintmax_t getBytesRead() {
+        return getAsyncSocketData()->bytesRead;
+    }
+
+    /* Also what was written and has to wait */
+    uintmax_t getBytesWritten() {
+        return getAsyncSocketData()->bytesSent + getAsyncSocketData()->buffer.length() + (isCorked() ? getLoopData()->corkOffset : 0);
     }
 
     /* Write in three levels of prioritization: cork-buffer, syscall, socket-buffer. Always drain if possible.

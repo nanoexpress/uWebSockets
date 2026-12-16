@@ -18,6 +18,7 @@
 #ifndef UWS_ASYNCSOCKETDATA_H
 #define UWS_ASYNCSOCKETDATA_H
 
+#include <cstdint>
 #include <string>
 
 namespace uWS {
@@ -86,6 +87,9 @@ struct AsyncSocketData {
      * side has ended what it sends */
     enum { PAUSE = 1, HELD_REQUESTS = 2, ENDED = 4 };
     int readingStoppedBy = 0;
+
+    /* What came in and what was sent since the connection opened, over TLS without what that adds */
+    uintmax_t bytesRead = 0, bytesSent = 0;
 
     /* Whether the application holds the other side back */
     bool isPaused() {
