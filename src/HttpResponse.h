@@ -1149,6 +1149,14 @@ public:
         return !(httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING);
     }
 
+    /* What a request handler may not return with: no response, and neither an abort handler nor a file being sent, so
+     * that nothing would answer the request or hear that it is gone */
+    bool isUnanswered() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+
+        return (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) && !httpResponseData->onAborted && !httpResponseData->file;
+    }
+
     /* Corks the response if possible. Leaves already corked socket be. */
     HttpResponse *cork(MoveOnlyFunction<void()> &&handler) {
         if (!Super::isCorked() && Super::canCork()) {
