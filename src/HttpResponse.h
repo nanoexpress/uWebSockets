@@ -969,6 +969,33 @@ public:
         internalEnd(data, data.length(), false, true, closeConnection);
     }
 
+    /* End the response with trailers behind its body, header lines as writeHeaderLines takes them. The body goes in chunks
+     * for them; where it cannot (it has a Content-Length, the request is HTTP 1.0) and without a body they are left out */
+    void endWithTrailers(std::string_view data, std::string_view trailers, bool closeConnection = false) {
+        writeStatus(HTTP_200_OK);
+
+        int &state = getHttpResponseData()->state;
+        if (state & HttpResponseData<SSL>::HTTP_WITHOUT_BODY) {
+            /* Chunks say no length */
+            return endBodiless(0, closeConnection);
+        }
+        if (!isWithoutChunks() && !(state & HttpResponseData<SSL>::HTTP_END_CALLED)) {
+            if (closeConnection && !(state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WRITE_CALLED))) {
+                writeHeader("Connection", "close");
+            }
+            beginWrite();
+            write(data);
+            Super::write("0\r\n", 3);
+            Super::write(trailers.data(), (int) trailers.length());
+            Super::write("\r\n", 2);
+
+            /* All chunks are written: the end adds none */
+            state = (state & ~HttpResponseData<SSL>::HTTP_CODING_WRITTEN) | HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN;
+            data = {};
+        }
+        internalEnd(data, data.length(), false, true, closeConnection);
+    }
+
     /* Try and end the response. Returns [true, true] on success.
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
@@ -1208,6 +1235,12 @@ public:
         } else {
             onDataV2(nullptr);
         }
+    }
+
+    /* In a read handler, when it is called with the last segment: the trailer fields that came behind a chunked body, names and
+     * values as they came. Null when there are none */
+    const TrailerFields *getTrailers() {
+        return getHttpResponseData()->getTrailers();
     }
 
     /* Attach a read handler for data sent. Will be called with maxRemainingBodyLength. maxRemainingBodyLength == 0 is the same as isLast. */

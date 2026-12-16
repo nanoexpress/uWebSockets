@@ -29,6 +29,7 @@
 #include <memory>
 #include <string_view>
 #include <map>
+#include <vector>
 #include "MoveOnlyFunction.h"
 #include "ChunkedEncoding.h"
 
@@ -49,6 +50,12 @@
 #include <immintrin.h>
 #define UWS_HTTP_USE_AVX2
 #endif
+#endif
+
+#if defined(__GNUC__)
+#define UWS_HTTP_NOINLINE __attribute__((noinline))
+#else
+#define UWS_HTTP_NOINLINE
 #endif
 
 /* On little endian, the lowest flagged byte of the word scanners below is the first such byte in memory
@@ -84,6 +91,8 @@ struct HttpRequest {
 private:
     struct Header {
         std::string_view key, value;
+        /* Which letters of the key came as capitals, a bit for each of its first 64 characters */
+        uint64_t capitals;
     };
     /* A table is the request line, this many headers and an empty key. The rare request with more headers
      * than there is room for in here gets a table from the heap */
@@ -99,6 +108,8 @@ private:
     Header *lastHeader = usualHeaders + USUAL_HEADERS_COUNT + 1;
     bool ancientHttp;
     std::string_view path;
+    /* The path of a tunnel, told from that of http://host by where it is */
+    static constexpr char TUNNEL_PATH[] = "/";
     unsigned int querySeparator;
     bool didYield;
     /* Where the body would begin and where what was received ends: getBody tells from these
@@ -154,6 +165,11 @@ public:
 
         std::pair<std::string_view, std::string_view> operator*() const {
             return {ptr->key, ptr->value};
+        }
+
+        /* Which letters of the name, which is in lower case, came as capitals: bit n stands for character n, up to 63 */
+        uint64_t capitals() const {
+            return ptr->capitals;
         }
     };
 
@@ -230,9 +246,14 @@ public:
         return path;
     }
 
-    /* The target as it came: path and query, or all of http://host/path?query */
+    /* The target as it came: path and query, all of http://host/path?query, or the host:port of CONNECT */
     std::string_view getFullUrl() {
         return std::string_view(headers->value.data(), headers->value.length());
+    }
+
+    /* Whether it asks for a connection to the host it names, not for something here (RFC 9110 9.3.6) */
+    bool isTunnel() {
+        return path.data() == TUNNEL_PATH;
     }
 
     /* Hack: this should be getMethod */
@@ -324,12 +345,20 @@ public:
 
 };
 
+/* The fields behind a chunked body (RFC 9112 7.1.2): names and values as they came */
+typedef std::vector<std::pair<std::string_view, std::string_view>> TrailerFields;
+
 struct HttpParser {
 
 private:
+    /* What came of a head, or of a trailer section, that is not all here */
     std::string fallback;
     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
     uint64_t remainingStreamingBytes = 0;
+    /* Of the chunk whose size was read last */
+    unsigned int chunkExtensionLength = 0;
+    /* While the data handler is called with the end of a body that has a trailer section */
+    const TrailerFields *trailers = nullptr;
 
     /* Returns UINT64_MAX on error. Maximum 999999999 is allowed. */
     static uint64_t toUnsignedInteger(std::string_view str) {
@@ -417,37 +446,63 @@ private:
         return false;
     }
     
-    static inline void *consumeFieldName(char *p, char *end) {
 #ifdef UWS_HTTP_USE_SSE2
-        /* Letters and hyphens make up almost every field name: find the first other byte */
-        while (end - p >= 8) {
-            __m128i chunk = _mm_loadu_si128((const __m128i *) p);
-            __m128i folded = _mm_sub_epi8(_mm_or_si128(chunk, _mm_set1_epi8(32)), _mm_set1_epi8('a'));
-            __m128i alpha = _mm_cmpeq_epi8(_mm_min_epu8(folded, _mm_set1_epi8(25)), folded);
-            unsigned int other = ~(unsigned int) _mm_movemask_epi8(_mm_or_si128(alpha, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('-')))) & 0xffff;
-            /* Upper case is a letter without bit 5 */
-            unsigned int upper = (unsigned int) _mm_movemask_epi8(_mm_andnot_si128(_mm_slli_epi16(chunk, 2), alpha));
-            unsigned int length = other ? (unsigned int) __builtin_ctz(other) : 16;
-            if (upper & ((1u << length) - 1)) {
-                /* Set bit 5 of the letters of the name and write the chunk back as a whole: one store
-                 * however many letters, instead of a loop over them. The bytes behind the name are
-                 * rewritten as they are. */
-                static const signed char nameBytes[32] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
-                __m128i lower = _mm_and_si128(_mm_and_si128(alpha, _mm_set1_epi8(32)), _mm_loadu_si128((const __m128i *) (nameBytes + 16 - length)));
-                _mm_storeu_si128((__m128i *) p, _mm_or_si128(chunk, lower));
-            }
-            p += length;
-            if (other) [[likely]] {
-                if (*p == ':') [[likely]] {
-                    return (void *)p;
-                }
-                break;
-            }
+    /* Puts the letters and hyphens at p, which make up almost every field name, in lower case, up to 16 of them, and moves p
+     * behind them. capitals gets a bit for each letter that came as one. Returns whether all 16 bytes were such */
+    static inline bool lowerLetters(char *&p, unsigned int &capitals) {
+        __m128i chunk = _mm_loadu_si128((const __m128i *) p);
+        __m128i folded = _mm_sub_epi8(_mm_or_si128(chunk, _mm_set1_epi8(32)), _mm_set1_epi8('a'));
+        __m128i alpha = _mm_cmpeq_epi8(_mm_min_epu8(folded, _mm_set1_epi8(25)), folded);
+        unsigned int other = ~(unsigned int) _mm_movemask_epi8(_mm_or_si128(alpha, _mm_cmpeq_epi8(chunk, _mm_set1_epi8('-')))) & 0xffff;
+        /* Upper case is a letter without bit 5 */
+        unsigned int upper = (unsigned int) _mm_movemask_epi8(_mm_andnot_si128(_mm_slli_epi16(chunk, 2), alpha));
+        unsigned int length = other ? (unsigned int) __builtin_ctz(other) : 16;
+        capitals = upper & ((1u << length) - 1);
+        if (capitals) {
+            /* Set bit 5 of the letters of the name and write the chunk back as a whole: one store
+             * however many letters, instead of a loop over them. The bytes behind the name are
+             * rewritten as they are. */
+            static const char lowerCase[32] = {32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32};
+            __m128i lower = _mm_and_si128(alpha, _mm_loadu_si128((const __m128i *) (lowerCase + 16 - length)));
+            _mm_storeu_si128((__m128i *) p, _mm_or_si128(chunk, lower));
         }
+        p += length;
+        return !other;
+    }
 #endif
+
+    /* Returns where the name ends, and in capitals which of its letters came as such, as HttpRequest::Header has them */
+    static inline void *consumeFieldName(char *p, char *end, uint64_t &capitals) {
+        char *name = p;
+        auto isCapital = [name, &capitals](char *letter) {
+            if (letter - name < 64) {
+                capitals |= (uint64_t) 1 << (letter - name);
+            }
+        };
+#ifdef UWS_HTTP_USE_SSE2
+        if (end - p >= 8) [[likely]] {
+            unsigned int letters;
+            bool more = lowerLetters(p, letters);
+            capitals = letters;
+            while (more && end - p >= 8) {
+                ptrdiff_t at = p - name;
+                more = lowerLetters(p, letters);
+                if (at < 64) {
+                    capitals |= (uint64_t) letters << at;
+                }
+            }
+            if (*p == ':') [[likely]] {
+                return (void *)p;
+            }
+        } else
+#else
+        (void) end;
+#endif
+        capitals = 0;
         /* Best case fast path (particularly useful with clang) */
         while (true) {
             while ((*p >= 65) & (*p <= 90)) [[likely]] {
+                isCapital(p);
                 *p |= 32;
                 p++;
             }
@@ -466,10 +521,24 @@ private:
         }
 
         /* Generic */
-        while (isFieldNameByteFastLowercased(*(unsigned char *)p)) {
-            p++;
+        for (char received = *p; isFieldNameByteFastLowercased(*(unsigned char *)p); received = *++p) {
+            if (received != *p) {
+                isCapital(p);
+            }
         }
         return (void *)p;
+    }
+
+    /* For a head of which more is to come: gives the names in front of last the capitals back that they came with, as it
+     * is parsed again from its beginning then. Returns 0, what was parsed of it */
+    static unsigned int restoreCapitals(HttpRequest *req, HttpRequest::Header *last) {
+        for (HttpRequest::Header *header = req->headers + 1; header != last; header++) {
+            char *letter = const_cast<char *>(header->key.data());
+            for (uint64_t capitals = header->capitals; capitals; capitals >>= 1) {
+                *letter++ ^= (char) ((capitals & 1) << 5);
+            }
+        }
+        return 0;
     }
 
     /* Position of the first byte less than 33 (catches post padded CR) or more than 126 (not ASCII) */
@@ -500,8 +569,12 @@ private:
     }
 
     /* Whether a target that does not begin with / is in one of the other forms a server is sent (RFC 9112 3.2), or
-     * the beginning of one: * for OPTIONS, or an absolute URL, of which what is in front of :// is to be letters */
+     * the beginning of one: * for OPTIONS, the host and port of CONNECT, or an absolute URL, of which what is in front of
+     * :// is to be letters */
     static bool isOtherTarget(std::string_view method, char *target, char *end) {
+        if (method == "CONNECT") {
+            return (unsigned char) *target > 32 && *target != '?' && *target != '*';
+        }
         if (*target == '*') {
             return method == "OPTIONS" && (target + 1 == end || target[1] == 32);
         }
@@ -547,18 +620,11 @@ private:
             if (memcmp(" HTTP/1.1\r\n", data, 11) == 0 || memcmp(" HTTP/1.0\r\n", data, 11) == 0) {
                 return data + 11;
             }
-            /* If we stand at the post padded CR, we have fragmented input so try again later */
-            if (data[0] == '\r') {
-                return nullptr;
-            }
             /* This is an error */
             return (char *) 0x1;
         }
         /* If we stand at the post padded CR, we have fragmented input so try again later */
-        if (data[0] == '\r') {
-            return nullptr;
-        }
-        return (char *) 0x1;
+        return data == end ? nullptr : (char *) 0x1;
     }
 
     /* RFC 9110: 5.5 Field Values (TLDR; anything above 31 but DEL (127) is allowed; htab (9) is also allowed)
@@ -655,7 +721,7 @@ private:
              * instead of waiting for the length of the name. Only used once the name is known to be valid. */
             char *valueEnd = (char *) tryConsumeFieldValue(postPaddedBuffer, end);
 #endif
-            postPaddedBuffer = (char *) consumeFieldName(postPaddedBuffer, end);
+            postPaddedBuffer = (char *) consumeFieldName(postPaddedBuffer, end, headers->capitals);
             headers->key = std::string_view(preliminaryKey, (size_t) (postPaddedBuffer - preliminaryKey));
 
             /* We should not accept whitespace between key and colon, so colon must foloow immediately */
@@ -663,7 +729,7 @@ private:
             if (postPaddedBuffer[0] != ':' || preliminaryKey == postPaddedBuffer) {
                 /* If we stand at the end, we are fragmented */
                 if (postPaddedBuffer == end) {
-                    return 0;
+                    return restoreCapitals(req, headers + 1);
                 }
                 /* A request without any header, as HTTP 1.0 may have it */
                 if (headers == req->headers + 1 && preliminaryKey == postPaddedBuffer && postPaddedBuffer[0] == '\r' && (postPaddedBuffer[1] == '\n' || postPaddedBuffer + 1 == end)) {
@@ -728,7 +794,7 @@ private:
                         if (postPaddedBuffer + 1 < end) {
                             err = HTTP_ERROR_400_BAD_REQUEST;
                         }
-                        return 0;
+                        return restoreCapitals(req, headers);
                     }
                 }
             } else {
@@ -736,7 +802,7 @@ private:
                 if (postPaddedBuffer + 1 < end) {
                     err = HTTP_ERROR_400_BAD_REQUEST;
                 }
-                return 0;
+                return restoreCapitals(req, headers + 1);
             }
         }
         /* We ran out of header space, too large request */
@@ -744,28 +810,91 @@ private:
         return 0;
     }
 
-    /* Emits what is here of the body that remainingStreamingBytes stands for and moves data and length past it.
-     * Returns what the data handler did, or fullptr for an invalid chunked encoding. The end is emitted once the
-     * whole message is here, for a chunked one with its trailer section, so that the handler can return pauseptr there.
-     * Nothing of this parser is touched after a handler that did not return user: it may be gone. */
-    void *consumeBody(char *&data, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
-        if (isParsingChunkedEncoding(remainingStreamingBytes)) {
-            std::string_view dataToConsume(data, length);
-            for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true)) {
-                /* The remaining length is practically infinity until the zero size chunk, which ends the message below */
-                if (chunk.length()) {
-                    void *returnedUser = dataHandler(user, chunk, UINT64_MAX);
-                    if (returnedUser != user) {
-                        return returnedUser;
-                    }
-                }
+    /* Takes what came of a trailer section, whose lines the chunked decoder has checked, and ends the body once all of it
+     * is here. It has the limits of a head. Returns as consumeBody does */
+    void *consumeTrailers(std::string_view section, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
+        if (fallback.length() + section.length() > MAX_FALLBACK_SIZE) {
+            length = HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
+            return FULLPTR;
+        }
+        std::string whole;
+        if (remainingStreamingBytes || fallback.length()) {
+            fallback.append(section);
+            if (remainingStreamingBytes) {
+                return user;
             }
-            if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+            whole = std::move(fallback);
+            fallback.clear();
+            section = whole;
+        }
+
+        TrailerFields fields;
+        for (size_t end; (end = section.find("\r\n")); section.remove_prefix(end + 2)) {
+            size_t colon = section.find(':');
+            std::string_view name = section.substr(0, colon), value = section.substr(colon + 1, end - colon - 1);
+            while (value.length() && (value.front() == ' ' || value.front() == '\t')) {
+                value.remove_prefix(1);
+            }
+            while (value.length() && (value.back() == ' ' || value.back() == '\t')) {
+                value.remove_suffix(1);
+            }
+            /* Who merges the fields into those of the head must not find another framing here (RFC 9110 6.5.1) */
+            if (HttpRequest::hasToken(name, "content-length") || HttpRequest::hasToken(name, "transfer-encoding")) {
+                length = HTTP_ERROR_400_BAD_REQUEST;
                 return FULLPTR;
             }
-            data = (char *) dataToConsume.data();
-            length = (unsigned int) dataToConsume.length();
-            return remainingStreamingBytes ? user : dataHandler(user, {}, 0);
+            if (fields.size() == UWS_HTTP_MAX_HEADERS_COUNT) {
+                length = HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
+                return FULLPTR;
+            }
+            fields.emplace_back(name, value);
+        }
+
+        /* The empty line alone may have come in a read of its own */
+        trailers = fields.size() ? &fields : nullptr;
+        void *returnedUser = dataHandler(user, {}, 0);
+        if (returnedUser == user || returnedUser == PAUSEPTR) {
+            trailers = nullptr;
+        }
+        return returnedUser;
+    }
+
+    /* consumeBody for a chunked body. By itself, so that the many requests without one do not set up its frame */
+    UWS_HTTP_NOINLINE void *consumeChunks(char *&data, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
+        std::string_view dataToConsume(data, length);
+        const char *trailerSection = remainingStreamingBytes & STATE_TRAILER_MODE ? data : nullptr;
+        for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true, &chunkExtensionLength)) {
+            /* The remaining length is practically infinity until the zero size chunk, which ends the message below */
+            if (chunk.length()) {
+                void *returnedUser = dataHandler(user, chunk, UINT64_MAX);
+                if (returnedUser != user) {
+                    return returnedUser;
+                }
+            } else {
+                trailerSection = dataToConsume.data();
+            }
+        }
+        if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
+            length = chunkExtensionLength > MAX_CHUNK_EXTENSION_LENGTH ? HTTP_ERROR_413_PAYLOAD_TOO_LARGE : HTTP_ERROR_400_BAD_REQUEST;
+            return FULLPTR;
+        }
+        data = (char *) dataToConsume.data();
+        length = (unsigned int) dataToConsume.length();
+        /* Mostly it is the empty line alone, in one piece */
+        if (trailerSection && (remainingStreamingBytes || data - trailerSection != 2 || fallback.length())) [[unlikely]] {
+            return consumeTrailers({trailerSection, (size_t) (data - trailerSection)}, length, user, dataHandler);
+        }
+        return remainingStreamingBytes ? user : dataHandler(user, {}, 0);
+    }
+
+    /* Emits what is here of the body that remainingStreamingBytes stands for and moves data and length past it.
+     * Returns what the data handler did, or fullptr for an invalid chunked encoding, with the error in length. The end is
+     * emitted once the whole message is here, for a chunked one with its trailer section, so that the handler can return
+     * pauseptr there.
+     * Nothing of this parser is touched after a handler that did not return user: it may be gone. */
+    void *consumeBody(char *&data, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
+        if (isParsingChunkedEncoding(remainingStreamingBytes)) [[unlikely]] {
+            return consumeChunks(data, length, user, dataHandler);
         }
 
         std::string_view chunk(data, (size_t) std::min<uint64_t>(remainingStreamingBytes, length));
@@ -846,7 +975,7 @@ private:
 
             /* Break if no host header, which HTTP 1.0 may come without. An empty one is valid (RFC 9112 3.2) */
             if (!hostString.data() && !req->ancientHttp) {
-                return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                return {req->getCaseSensitiveMethod() == "HEAD" ? HTTP_ERROR_400_NO_HOST_HEAD : HTTP_ERROR_400_NO_HOST, FULLPTR};
             }
 
             /* RFC 9112 6.3
@@ -884,10 +1013,14 @@ private:
             const char *querySeparatorPtr = (const char *) memchr(req->headers->value.data(), '?', req->headers->value.length());
             req->querySeparator = (unsigned int) ((querySeparatorPtr ? querySeparatorPtr : req->headers->value.data() + req->headers->value.length()) - req->headers->value.data());
 
-            /* The path of an absolute URL is behind its host, which is left to the app, and / if empty (RFC 9110 4.2.3) */
+            /* The path of an absolute URL is behind its host, which is left to the app, and / if empty (RFC 9110 4.2.3).
+             * Of the host and port of CONNECT it is / as well */
             req->path = req->headers->value.substr(0, req->querySeparator);
             if (req->path.front() != '/' && req->path.front() != '*') [[unlikely]] {
-                size_t authority = req->path.find("://") + 3;
+                size_t scheme = 0;
+                while ((req->path[scheme] | 32) >= 'a' && (req->path[scheme] | 32) <= 'z') scheme++;
+                bool isTunnel = !scheme || req->path.compare(scheme, 3, "://");
+                size_t authority = isTunnel ? 0 : scheme + 3;
                 size_t start = req->path.find('/', authority);
                 /* What may be in the host, the port and a user (RFC 3986 3.2) */
                 for (char c : req->path.substr(authority, start - authority)) {
@@ -895,7 +1028,7 @@ private:
                         return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                     }
                 }
-                req->path = start == std::string_view::npos ? std::string_view("/") : req->path.substr(start);
+                req->path = isTunnel ? std::string_view(HttpRequest::TUNNEL_PATH) : start == std::string_view::npos ? std::string_view("/") : req->path.substr(start);
             }
 
             /* If returned socket is not what we put in we need
@@ -937,7 +1070,7 @@ private:
             returnedUser = consumeBody(data, length, user, dataHandler);
             consumedTotal += before - length;
             if (returnedUser != user) {
-                return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : consumedTotal, returnedUser};
+                return {returnedUser == FULLPTR ? length : consumedTotal, returnedUser};
             }
 
             if (CONSUME_MINIMALLY) {
@@ -957,9 +1090,19 @@ public:
         return remainingStreamingBytes;
     }
 
+    /* In the data handler, when it is called with the end of a body: the trailer fields behind it. Null when there are none */
+    const TrailerFields *getTrailers() {
+        return trailers;
+    }
+
     /* Whether a request has begun to come in, with less than its whole head */
     bool hasPartialHead() {
         return fallback.length();
+    }
+
+    /* Whether a request would be cut short if nothing more came: empty lines in front of one are none (RFC 9112 2.2) */
+    bool isInsideRequest() {
+        return isStreamingBody() || fallback.find_first_not_of("\r\n") != std::string::npos;
     }
 
     /* Returns [0, user], or [how much at the end of data was not parsed, what a handler returned in place of it or pauseptr],
@@ -971,7 +1114,7 @@ public:
         if (remainingStreamingBytes) {
             void *returnedUser = consumeBody(data, length, user, dataHandler);
             if (returnedUser != user) {
-                return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : length, returnedUser};
+                return {length, returnedUser};
             }
         } else if (fallback.length()) {
             unsigned int had = (unsigned int) fallback.length();
@@ -1008,7 +1151,7 @@ public:
                     returnedUser = consumeBody(data, length, user, dataHandler);
                 }
                 if (returnedUser != user) {
-                    return {returnedUser == FULLPTR ? HTTP_ERROR_400_BAD_REQUEST : length, returnedUser};
+                    return {length, returnedUser};
                 }
 
             } else {
