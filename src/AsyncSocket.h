@@ -24,7 +24,6 @@
  * to unsigned length for everything to/from uSockets - this would however remove the opportunity
  * to signal error with -1 (which is how the entire UNIX syscalling is built). */
 
-#include <algorithm>
 #include <cstring>
 #include <iostream>
 
@@ -41,14 +40,6 @@
 #include "LoopData.h"
 #include "AsyncSocketData.h"
 
-/* (the C++ of a program with TLS needs the define that uSockets is built with) */
-#ifdef LIBUS_USE_OPENSSL
-/* What uSockets calls with the data it read from a TLS socket, see splitTlsReads. It is in src/crypto/openssl.c of
- * uSockets, but in none of its headers */
-struct us_internal_ssl_socket_t;
-extern "C" us_internal_ssl_socket_t *ssl_on_data(us_internal_ssl_socket_t *s, void *data, int length);
-#endif
-
 namespace uWS {
 
     enum SendBufferAttribute {
@@ -58,7 +49,6 @@ namespace uWS {
     };
 
     template <bool, bool, typename> struct WebSocketContext;
-    template <bool> struct RawSocketContext;
 
 template <bool SSL>
 struct AsyncSocket {
@@ -109,51 +99,10 @@ private:
         return us_poll_events((us_poll_t *) this) & POLL_WRITABLE;
     }
 
-    /* uSockets polls for both events after a write that did not go out whole, and under TLS also after one that
-     * did in a second try: where reading is stopped, it stays so */
     int writeToSocket(const char *src, int length, int msgMore) {
         int written = us_socket_write(SSL, (us_socket_t *) this, src, length, msgMore);
         getAsyncSocketData()->bytesSent += (unsigned int) written;
-        if (getAsyncSocketData()->readingStoppedBy) [[unlikely]] {
-            changePoll(us_poll_events((us_poll_t *) this));
-        }
         return written;
-    }
-
-    /* What to return to uSockets after a read: it reads again after one that filled its buffer, whatever is polled for,
-     * unless it gets no socket back */
-    static us_socket_t *afterRead(us_socket_t *s, int length) {
-        bool isFull = length == LIBUS_RECV_BUFFER_LENGTH;
-        return isFull && !us_socket_is_closed(SSL, s) && ((AsyncSocket<SSL> *) s)->getAsyncSocketData()->readingStoppedBy ? nullptr : s;
-    }
-
-    /* For a context whose handler for data is set: over TLS, hands a long read to uSockets in two parts.
-     *
-     * uSockets decrypts a read into a buffer as long as the read can be. When that is full, as with what was left of the
-     * read before, it has the text handled with the rest not decrypted yet, and any write until then makes it forget the
-     * rest, which breaks the connection. The text of half a read never fills it. ssl_on_data takes each part as it
-     * takes a read: the context is that of the socket by then, which the first part may have upgraded, and one that the
-     * first part shut down has no data handled. The second part is handed over also when the first paused the socket. One
-     * that the first part made raw decrypts the second itself.
-     *
-     * This stands on what uSockets does not promise: that ssl_on_data is all it calls with a read, that this has all the
-     * text handled before it returns, and that the loop reads no more when it gets no socket back. Were the function
-     * gone, a program would not link, and one that loads this as a library would end with its name at the first read.
-     * tests/tls.js and tests/flow.js of the bindings fail on the rest */
-    static void splitTlsReads([[maybe_unused]] us_socket_context_t *context) {
-#ifdef LIBUS_USE_OPENSSL
-        if constexpr (SSL) {
-            us_socket_context_on_data(0, context, [](us_socket_t *s, char *data, int length) {
-                int first = std::min<int>(length, LIBUS_RECV_BUFFER_LENGTH / 2);
-                s = (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data, first);
-                if (first != length && !us_socket_is_closed(SSL, s)) {
-                    s = RawSocketContext<SSL>::isRaw(s) ? RawSocketContext<SSL>::onCiphertext(s, data + first, length - first)
-                        : (us_socket_t *) ssl_on_data((us_internal_ssl_socket_t *) s, data + first, length - first);
-                }
-                return afterRead(s, length);
-            });
-        }
-#endif
     }
 
     void setOption(int level, int name, int value) {

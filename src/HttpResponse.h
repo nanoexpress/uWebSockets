@@ -527,8 +527,6 @@ private:
             /* uSockets goes on polling for writable only after a write that failed, and knows nothing of sendfile.
              * This write always fails, and sends nothing: it has no source. It goes past TLS, to the socket itself */
             us_socket_write(0, (us_socket_t *) this, nullptr, 1, 0);
-            /* It polls for readable as well: not while reading is stopped */
-            Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
         }
 
         /* HttpContext goes on from there, and counts the ticks at which the client took nothing */
