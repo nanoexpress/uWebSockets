@@ -187,7 +187,6 @@ struct RawSocketBehavior {
 
 template <bool SSL>
 struct RawSocketContext {
-    template <bool> friend struct AsyncSocket;
     template <bool> friend struct TemplatedApp;
     template <bool> friend struct HttpContext;
     template <bool> friend struct HttpResponse;
@@ -226,9 +225,8 @@ private:
     }
 
 #ifdef LIBUS_USE_OPENSSL
-    /* How uSockets reads TLS is made for HTTP: a close_notify closes the connection, without what came before it in the
-     * same read and with what is still to be sent, and nothing is read once ours was sent. So a raw socket reads its TLS
-     * here, through a BIO of its own */
+    /* How uSockets reads TLS is made for HTTP: a close_notify closes the connection, with what is still to be sent, and
+     * nothing is read once ours was sent. So a raw socket reads its TLS here, through a BIO of its own */
     static int readCiphertext(BIO *bio, char *dst, int length) {
         std::string_view &ciphertext = ((RawSocket<SSL> *) BIO_get_data(bio))->getRawSocketData()->ciphertext;
         BIO_clear_retry_flags(bio);
@@ -245,10 +243,6 @@ private:
         BIO_clear_retry_flags(bio);
         us_socket_t *s = (us_socket_t *) BIO_get_data(bio);
         int written = us_socket_write(0, s, data, length, 0);
-        /* As AsyncSocket::writeToSocket, for what TLS writes of its own */
-        if (((RawSocket<SSL> *) s)->getRawSocketData()->readingStoppedBy) {
-            ((AsyncSocket<SSL> *) s)->changePoll(us_poll_events((us_poll_t *) s));
-        }
         if (!written) {
             BIO_set_retry_write(bio);
             return -1;
@@ -270,11 +264,6 @@ private:
         BIO_set_init(bio, 1);
         BIO_set_data(bio, s);
         SSL_set_bio((::SSL *) us_socket_get_native_handle(SSL, s), bio, bio);
-    }
-
-    /* The BIO of uSockets is for all the sockets of a loop */
-    static bool isRaw(us_socket_t *s) {
-        return BIO_get_data(SSL_get_rbio((::SSL *) us_socket_get_native_handle(SSL, s))) == s;
     }
 
     static us_socket_t *onCiphertext(us_socket_t *s, char *data, int length) {
@@ -311,10 +300,10 @@ private:
         us_socket_context_on_data(0, getSocketContext(), [](us_socket_t *s, char *data, int length) {
 #ifdef LIBUS_USE_OPENSSL
             if constexpr (SSL) {
-                return AsyncSocket<SSL>::afterRead(onCiphertext(s, data, length), length);
+                return onCiphertext(s, data, length);
             }
 #endif
-            return AsyncSocket<SSL>::afterRead(onData(s, {data, (size_t) length}), length);
+            return onData(s, {data, (size_t) length});
         });
 
         us_socket_context_on_writable(SSL, getSocketContext(), [](us_socket_t *s) {

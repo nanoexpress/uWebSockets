@@ -329,7 +329,6 @@ private:
 
             return s;
         });
-        AsyncSocket<SSL>::splitTlsReads(getSocketContext());
 
         /* Handle HTTP write out (note: SSL_read may trigger this spuriously, the app need to handle spurious calls) */
         us_socket_context_on_writable(SSL, getSocketContext(), [](auto *s) {
