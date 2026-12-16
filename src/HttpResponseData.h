@@ -118,7 +118,9 @@ private:
         HTTP_WITHOUT_BODY = 128, // used, the response has no body: it is one to HEAD, or its status is 1xx, 204 or 304
         HTTP_WITHOUT_LENGTH = 256, // used, the status is 1xx, 204 or 304
         HTTP_LENGTH_WRITTEN = 512, // used, the app wrote Content-Length
-        HTTP_CODING_WRITTEN = 1024 // used, the app wrote Transfer-Encoding
+        HTTP_CODING_WRITTEN = 1024, // used, the app wrote Transfer-Encoding
+        HTTP_WITHOUT_KEEP_ALIVE = 2048, // used, HttpTimeouts::keepAlive is left out
+        HTTP_OWN_STALL = 4096 // used, stall goes instead of HttpTimeouts::stall
     };
 
     /* Per socket event handlers */
@@ -135,6 +137,13 @@ private:
 
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
+
+    /* In milliseconds, 0 for never: when the request began that is not all there yet, if that is limited, and by when
+     * the client has to go on, if the next tick of uSockets does not tell. See HttpResponse::expectWithin */
+    int64_t startedAt = 0, expectedBy = 0;
+
+    /* See HttpResponse::setStall */
+    unsigned int stall = 0;
 
     /* What came in behind a request that is not done, if anything did */
     std::unique_ptr<BackPressure> held;

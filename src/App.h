@@ -160,6 +160,26 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* How long the clients of this app may take, from the next thing a connection waits for on; a request that is coming in
+     * already is held to new limits within half a minute */
+    TemplatedApp &&setTimeouts(HttpTimeouts timeouts) {
+        /* The head is a part of the request */
+        if (!timeouts.head || (timeouts.request && timeouts.request < timeouts.head)) {
+            timeouts.head = timeouts.request;
+        }
+        HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
+        httpContextData->keepAliveLines.clear();
+        if (timeouts.keepAlive) {
+            httpContextData->keepAliveLines = "Connection: keep-alive\r\n";
+            if (timeouts.keepAlive->length()) {
+                httpContextData->keepAliveLines += "Keep-Alive: " + *timeouts.keepAlive + "\r\n";
+            }
+        }
+        httpContextData->timeouts = std::move(timeouts);
+
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     /* Same as publish, but takes a prepared message */
     bool publishPrepared(std::string_view topic, PreparedMessage &preparedMessage) {
         if (!topicTree) {

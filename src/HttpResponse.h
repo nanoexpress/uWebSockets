@@ -33,15 +33,14 @@
 
 #include "MoveOnlyFunction.h"
 
+#include <chrono>
+
 /* todo: tryWrite is missing currently, only send smaller segments with write */
 
 namespace uWS {
 
 /* Some pre-defined status constants to use with writeStatus */
 static const char *HTTP_200_OK = "200 OK";
-
-/* The general timeout for HTTP sockets */
-static const int HTTP_TIMEOUT_S = 10;
 
 template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
@@ -77,7 +76,10 @@ private:
             /* An HTTP 1.0 client does not know chunks, the end of the connection is the end of a body without a length */
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
                 writeAncientConnection(httpResponseData->state & HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN);
-            } else if (!(httpResponseData->state & (HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN | HttpResponseData<SSL>::HTTP_CODING_WRITTEN))) {
+            } else {
+                writeKeepAlive();
+            }
+            if (!(httpResponseData->state & (HttpResponseData<SSL>::HTTP_ANCIENT | HttpResponseData<SSL>::HTTP_LENGTH_WRITTEN | HttpResponseData<SSL>::HTTP_CODING_WRITTEN))) {
                 writeHeader("Transfer-Encoding", "chunked");
             }
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WRITE_CALLED;
@@ -88,20 +90,39 @@ private:
     }
 
     /* An HTTP 1.0 client that asked to keep the connection waits to be told that it is kept, for which the
-     * length of the body has to be known. The timeout is the shortest there is, HTTP_TIMEOUT_S comes out
-     * as 8 to 12 seconds, and what Node.js says */
+     * length of the body has to be known. The timeout is shorter than HttpTimeouts::idle, and what Node.js says */
     void writeAncientConnection(bool keep) {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
 
         if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
             return;
         }
-        if (keep) {
+        if (keep && getContextData()->keepAliveLines.length()) {
+            writeKeepAlive();
+        } else if (keep) {
             writeHeader("Connection", "keep-alive");
             writeHeader("Keep-Alive", "timeout=5");
         } else {
             writeHeader("Connection", "close");
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
+        }
+    }
+
+    /* HttpTimeouts::keepAlive, in a response that keeps the connection */
+    void writeKeepAlive() {
+        const std::string &lines = getContextData()->keepAliveLines;
+        if (!lines.length() || getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WITHOUT_KEEP_ALIVE)) {
+            return;
+        }
+        writeOwnLines(lines);
+    }
+
+    /* Header lines of ours, as they are */
+    void writeOwnLines(std::string_view lines) {
+        if (char *dst = Super::tryCorkReserve(lines.length())) {
+            memcpy(dst, lines.data(), lines.length());
+        } else {
+            Super::write(lines.data(), (int) lines.length());
         }
     }
 
@@ -170,7 +191,7 @@ private:
     void writeMark() {
         /* Date is written unless omitDate() said otherwise */
         if (!(getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WITHOUT_DATE)) {
-            writeHeader("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_context_loop(SSL, (us_socket_context(SSL, (us_socket_t *) this)))))->date, 29));
+            writeOwnLines({Super::getLoopData()->dateLine, 37});
         }
 
         /* You can disable this altogether */
@@ -196,6 +217,91 @@ private:
         if (httpResponseData->held) {
             Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
         }
+    }
+
+    HttpContextData<SSL> *getContextData() {
+        return ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
+    }
+
+    const HttpTimeouts &getTimeouts() {
+        return getContextData()->timeouts;
+    }
+
+    static int64_t now() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    /* Something has to happen in this many seconds, or with 0 at any time, or the connection is closed. The first tick of
+     * uSockets may come at once, so there is one more. The clock is looked at only where the request has a limit as well,
+     * and for a time longer than uSockets counts */
+    void expectWithin(unsigned int seconds) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->startedAt || seconds >= 238 * LIBUS_TIMEOUT_GRANULARITY) [[unlikely]] {
+            int64_t time = now();
+            httpResponseData->expectedBy = seconds ? time + seconds * 1000ll : 0;
+            return setTick(time);
+        }
+        httpResponseData->expectedBy = 0;
+        Super::timeout(seconds ? seconds + LIBUS_TIMEOUT_GRANULARITY : 0);
+    }
+
+    /* The client has to go on: with another request once the response is sent, else by sending more of the body or taking
+     * more of the response */
+    void waitForClient() {
+        const HttpTimeouts &timeouts = getTimeouts();
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        unsigned int seconds;
+        if (hasResponded() && !Super::isWaitingToWrite() && !(timeouts.stall && httpResponseData->isStreamingBody())) {
+            seconds = httpResponseData->state ? timeouts.idle : timeouts.open;
+        } else {
+            seconds = httpResponseData->state & HttpResponseData<SSL>::HTTP_OWN_STALL ? httpResponseData->stall : timeouts.stall;
+        }
+        expectWithin(seconds);
+    }
+
+    /* Called once a request is all there: the client has no timeout, unless it has to take the response or, after that, to
+     * send another request. A file has a tick of its own */
+    void waitAfterRequest() {
+        if (getHttpResponseData()->file) {
+            Super::timeout(getTimeouts().stall ? LIBUS_TIMEOUT_GRANULARITY : 0);
+        } else if (Super::isWaitingToWrite() || hasResponded()) {
+            waitForClient();
+        } else {
+            expectWithin(0);
+        }
+    }
+
+    /* Called after a read that left a request unfinished */
+    void waitForRequest() {
+        const HttpTimeouts &timeouts = getTimeouts();
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (!timeouts.head && timeouts.stall) {
+            return;
+        }
+        bool begins = !httpResponseData->startedAt;
+        if (begins && timeouts.head) {
+            httpResponseData->startedAt = now();
+        }
+        /* Where the response is out, every byte shows that the client goes on */
+        if (begins || (hasResponded() && !(timeouts.stall && httpResponseData->isStreamingBody()))) {
+            httpResponseData->isPaused() ? expectWithin(pauseTimeout()) : waitForClient();
+        }
+    }
+
+    /* By when a request that has begun has to be there, or a time that never comes */
+    int64_t getRequestLimit() {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        unsigned int seconds = httpResponseData->isStreamingBody() ? getTimeouts().request : getTimeouts().head;
+        return httpResponseData->startedAt && seconds ? httpResponseData->startedAt + seconds * 1000ll : INT64_MAX;
+    }
+
+    /* Have the clock looked at when the next limit is due, or in half a minute, as the limits may have changed by then */
+    void setTick(int64_t time) {
+        int64_t due = std::min(time + 28000, getRequestLimit());
+        if (getHttpResponseData()->expectedBy) {
+            due = std::min(due, getHttpResponseData()->expectedBy);
+        }
+        Super::timeout(due > time ? (unsigned int) ((due - time + 999) / 1000) : 1);
     }
 
     /* Returns true on success, indicating that it might be feasible to write more data.
@@ -265,7 +371,7 @@ private:
             }
 
             /* tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write */
-            Super::timeout(HTTP_TIMEOUT_S);
+            waitForClient();
             return true;
         } else {
             size_t written = 0;
@@ -289,6 +395,8 @@ private:
 
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_ANCIENT) {
                     writeAncientConnection(allowContentLength);
+                } else {
+                    writeKeepAlive();
                 }
 
                 /* WebSocket upgrades does not allow content-length */
@@ -344,10 +452,10 @@ private:
             /* Success is when we wrote the entire thing without any failures */
             bool success = written == data.length() && !failed;
 
-            /* If we are now at the end, start a timeout. Also start a timeout if we failed, or if an end left
-             * the body short of its Content-Length: the response stays open until it times out */
-            if (!success || httpResponseData->offset == totalSize || (headWritten && !optional)) {
-                Super::timeout(HTTP_TIMEOUT_S);
+            /* Start a timeout if we failed, or if an end left the body short of its Content-Length: the response stays open
+             * until it times out */
+            if (!success || (headWritten && !optional)) {
+                waitForClient();
             }
 
             /* Remove onAborted, onWritable function and mark done if we reach the end, or if we were given no data (faked size like in HEAD response) */
@@ -358,6 +466,7 @@ private:
              * out, only its total ends the body */
             if (httpResponseData->offset == totalSize || (!data.length() && !optional && !headWritten)) {
                 markDone();
+                waitForClient();
 
                 /* We need to check if we should close this socket here now */
                 if (!Super::isCorked()) {
@@ -421,9 +530,11 @@ private:
             Super::changePoll(Super::POLL_READABLE | Super::POLL_WRITABLE);
         }
 
-        /* HttpContext goes on from there */
+        /* HttpContext goes on from there, and counts the ticks at which the client took nothing */
         file->stalledTicks = 0;
-        Super::timeout(LIBUS_TIMEOUT_GRANULARITY);
+        if (getTimeouts().stall) {
+            Super::timeout(LIBUS_TIMEOUT_GRANULARITY);
+        }
 #endif
     }
 
@@ -470,6 +581,7 @@ public:
         char secWebSocketAccept[29] = {};
         WebSocketHandshake::generate(secWebSocketKey.data(), secWebSocketAccept);
 
+        omitKeepAlive();
         writeStatus("101 Switching Protocols")
             ->writeHeader("Upgrade", "websocket")
             ->writeHeader("Connection", "Upgrade")
@@ -530,6 +642,9 @@ public:
 
         /* Grab the httpContext from res */
         HttpContext<SSL> *httpContext = (HttpContext<SSL> *) us_socket_context(SSL, (struct us_socket_t *) this);
+
+        /* What stopped the reading was of HTTP */
+        Super::startReading(AsyncSocketData<SSL>::PAUSE | AsyncSocketData<SSL>::HELD_REQUESTS);
 
         /* Move any backpressure out of HttpResponse */
         BackPressure backpressure(std::move(((AsyncSocketData<SSL> *) getHttpResponseData())->buffer));
@@ -634,15 +749,17 @@ public:
     HttpResponse *pause() {
         Super::stopReading(AsyncSocketData<SSL>::PAUSE);
         if (!Super::isWaitingToWrite()) {
-            Super::timeout(pauseTimeout());
+            expectWithin(pauseTimeout());
         }
         return this;
     }
 
     /* None (0) while the application works on the response. After it nothing else would tell that nobody resumes, or
-     * that the client has left: long enough to work through one read (LIBUS_RECV_BUFFER_LENGTH) at 10 kB/s */
+     * that the client has left: long enough to work through one read (LIBUS_RECV_BUFFER_LENGTH) at 10 kB/s, which comes
+     * out as 56 to 60 seconds, and no less than the client has */
     unsigned int pauseTimeout() {
-        return hasResponded() ? 60 : 0;
+        unsigned int idle = getTimeouts().idle;
+        return hasResponded() && idle ? std::max(idle, 56u) : 0;
     }
 
     /* Read on. The client then has its timeout again to send a request, or more of a body that onData takes */
@@ -651,7 +768,7 @@ public:
         if (httpResponseData->isPaused()) {
             Super::startReading(AsyncSocketData<SSL>::PAUSE);
             if (hasResponded() || (httpResponseData->isStreamingBody() && httpResponseData->inStream)) {
-                Super::timeout(HTTP_TIMEOUT_S);
+                waitForClient();
             }
         }
         return this;
@@ -905,7 +1022,7 @@ public:
 
         bool ok = writeChunk(data);
         if (!ok) {
-            Super::timeout(HTTP_TIMEOUT_S);
+            waitForClient();
         }
 
         /* If we did not fail the write, accept more */
@@ -929,6 +1046,20 @@ public:
     /* Leave the Date header out of this response. Call before anything of the head is written */
     HttpResponse *omitDate() {
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WITHOUT_DATE;
+        return this;
+    }
+
+    /* Leave HttpTimeouts::keepAlive out of this response, which has a Connection or Keep-Alive of its own. To be called
+     * before the first of the body is written */
+    HttpResponse *omitKeepAlive() {
+        getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WITHOUT_KEEP_ALIVE;
+        return this;
+    }
+
+    /* HttpTimeouts::stall for this response alone, from what is written next on */
+    HttpResponse *setStall(unsigned int seconds) {
+        getHttpResponseData()->stall = seconds;
+        getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_OWN_STALL;
         return this;
     }
 
@@ -991,7 +1122,7 @@ public:
             if (failed) {
                 /* For now we only have one single timeout so let's use it */
                 /* This behavior should equal the behavior in HttpContext when uncorking fails */
-                Super::timeout(HTTP_TIMEOUT_S);
+                waitForClient();
             }
 
             /* If we have no backbuffer and we are connection close and we responded fully then close */
