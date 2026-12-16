@@ -29,14 +29,6 @@
 #include "AsyncSocket.h"
 #include "MoveOnlyFunction.h"
 
-#ifdef _WIN32
-#include <ws2tcpip.h>
-#else
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/socket.h>
-#endif
-
 #ifdef LIBUS_USE_OPENSSL
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -86,10 +78,6 @@ private:
 #endif
         return send(us_poll_fd((us_poll_t *) this), "", 0, flags) < 0 && errno != EWOULDBLOCK;
 #endif
-    }
-
-    void setOption(int level, int name, int value) {
-        setsockopt(us_poll_fd((us_poll_t *) this), level, name, (const char *) &value, sizeof(value));
     }
 
 public:
@@ -174,49 +162,13 @@ public:
         Super::startReading(RawSocketData<SSL>::PAUSE);
     }
 
-    void setNoDelay(bool enable) {
-        setOption(IPPROTO_TCP, TCP_NODELAY, enable);
-    }
-
-    /* Probes a client that says nothing, as libuv does: after delay seconds (0: when the system thinks fit) ten times, a
-     * second apart */
-    void setKeepAlive(bool enable, int delay) {
-        setOption(SOL_SOCKET, SO_KEEPALIVE, enable);
-        if (enable && delay > 0) {
-#if defined(TCP_KEEPIDLE)
-            setOption(IPPROTO_TCP, TCP_KEEPIDLE, delay);
-#elif defined(TCP_KEEPALIVE)
-            setOption(IPPROTO_TCP, TCP_KEEPALIVE, delay);
-#endif
-#if defined(TCP_KEEPINTVL) && defined(TCP_KEEPCNT)
-            setOption(IPPROTO_TCP, TCP_KEEPINTVL, 1);
-            setOption(IPPROTO_TCP, TCP_KEEPCNT, 10);
-#endif
-        }
-    }
-
+    /* See AsyncSocket */
+    using Super::setNoDelay;
+    using Super::setKeepAlive;
     using Super::getRemoteAddressAsText;
     using Super::getRemotePort;
-
-    /* Our address, empty on failure */
-    std::string_view getLocalAddressAsText() {
-        struct sockaddr_storage address;
-        socklen_t length = sizeof(address);
-        if (!getsockname(us_poll_fd((us_poll_t *) this), (struct sockaddr *) &address, &length)) {
-            if (address.ss_family == AF_INET) {
-                return Super::addressAsText({(char *) &((struct sockaddr_in *) &address)->sin_addr, 4});
-            }
-            if (address.ss_family == AF_INET6) {
-                return Super::addressAsText({(char *) &((struct sockaddr_in6 *) &address)->sin6_addr, 16});
-            }
-        }
-        return {};
-    }
-
-    /* Our port, or -1 on failure */
-    int getLocalPort() {
-        return us_socket_local_port(SSL, (us_socket_t *) this);
-    }
+    using Super::getLocalAddressAsText;
+    using Super::getLocalPort;
 };
 
 /* What becomes of the raw sockets of an app. All handlers are required. What they write is sent as one */

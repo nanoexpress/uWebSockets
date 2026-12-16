@@ -477,6 +477,7 @@ private:
             }
 
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+            httpResponseData->bytesRead += (unsigned int) length;
 
             /* Does this belong to requests that have to wait? */
             if (!httpResponseData->isStreamingBody() && (httpResponseData->held || !httpResponseData->isReadyForRequest())) {

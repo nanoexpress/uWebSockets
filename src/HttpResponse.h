@@ -504,6 +504,7 @@ private:
                 }
             } else {
                 sent = file->send((int) (intptr_t) Super::getNativeHandle());
+                httpResponseData->bytesSent += (uintmax_t) std::max<ptrdiff_t>(sent, 0);
             }
             if (sent > 0) {
                 httpResponseData->offset += (uintmax_t) sent;
@@ -561,6 +562,11 @@ public:
     }
 #endif
 
+    /* Once a body is under way, upgrade() is no upgrade: it ends the response instead */
+    bool canUpgrade() {
+        return !(getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED));
+    }
+
     /* Manually upgrade to WebSocket. Typically called in upgrade handler. Immediately calls open handler.
      * NOTE: Will invalidate 'this' as socket might change location in memory. Throw away after use. */
     template <typename UserData>
@@ -568,8 +574,7 @@ public:
             std::string_view secWebSocketExtensions,
             struct us_socket_context_t *webSocketContext) {
 
-        /* Once a body is under way, this is no upgrade: the response is ended instead */
-        if (getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+        if (!canUpgrade()) {
             internalEnd({nullptr, 0}, 0, false, false);
             return;
         }
@@ -702,17 +707,22 @@ public:
         }
     }
 
+    /* Whether upgradeRaw() does anything: not when a part of the response is written already, the connection is closed or
+     * App::raw was not called */
+    bool canUpgradeRaw() {
+        return !us_socket_is_closed(SSL, (us_socket_t *) this) && canUpgrade() && !(getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_STATUS_CALLED)
+            && ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData()->rawSocketContext;
+    }
+
     /* Takes the connection out of HTTP: from here on it is a RawSocket with the behavior of App::raw and this user data,
      * and this response is gone. Its open handler is called with what the client sent behind the request: once the
-     * request handler returned, or right away when that was earlier. Returns false, and does nothing, when a part of the
-     * response is written already, the connection is closed or App::raw was not called */
+     * request handler returned, or right away when that was earlier. Returns canUpgradeRaw() */
     bool upgradeRaw(void *userData) {
-        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
-        HttpContextData<SSL> *httpContextData = ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
-        if (!httpContextData->rawSocketContext || us_socket_is_closed(SSL, (us_socket_t *) this)
-            || httpResponseData->state & (HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) {
+        if (!canUpgradeRaw()) {
             return false;
         }
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
         bool isParsed = httpContextData->parsedSocket == this;
 
         /* The responses before this one */
@@ -736,10 +746,38 @@ public:
     /* Immediately terminate this Http response */
     using Super::close;
 
-    /* See AsyncSocket */
+    /* What the program keeps for the connection, for all of its requests: empty until it puts something in. It is destructed
+     * when the connection closes, behind the filter and the abort handler, and when the connection is upgraded */
+    std::unique_ptr<HttpConnectionData> &getConnectionData() {
+        return getHttpResponseData()->connectionData;
+    }
+
+    /* Closes the connection, whether it has a request or not. What was written is sent as far as the kernel takes it */
+    void closeConnection() {
+        Super::uncork();
+        Super::close();
+    }
+
+    /* Closes the connection once all is sent, of the response under way as well: right away when there is nothing to send. No
+     * more requests are handled */
+    void endConnection() {
+        closeConnectionAfterResponse();
+        if (hasResponded() && !Super::isCorked() && !Super::getBufferedAmount()) {
+            Super::shutdown();
+            Super::close();
+        }
+    }
+
+    /* See AsyncSocket. These are of the connection */
     using Super::getRemoteAddress;
     using Super::getRemoteAddressAsText;
     using Super::getRemotePort;
+    using Super::getLocalAddressAsText;
+    using Super::getLocalPort;
+    using Super::getBytesRead;
+    using Super::getBytesWritten;
+    using Super::setNoDelay;
+    using Super::setKeepAlive;
     using Super::getNativeHandle;
 
     /* Read no more of the request until resume() or the end of the response: the client is held back by TCP. The
