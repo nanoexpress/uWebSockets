@@ -49,6 +49,9 @@ namespace uWS {
     constexpr uint64_t STATE_IS_ERROR = ~0ull;
     constexpr uint64_t STATE_SIZE_OVERFLOW = 0x0Full << (sizeof(uint64_t) * 8 - 12);
 
+    /* Nothing reads the extension of a chunk, and no limit of the body counts it. A longer one is refused, as by Node.js */
+    constexpr unsigned int MAX_CHUNK_EXTENSION_LENGTH = 16384;
+
     /* Helper: RFC 9110 Section 5.6.2 Token character check */
     inline bool isValidTokenChar(unsigned char c) {
         if (c < 0x20 || c >= 0x7F) return false;
@@ -83,7 +86,8 @@ namespace uWS {
         return state == STATE_IS_ERROR;
     }
 
-    inline void consumeHexNumber(std::string_view &data, uint64_t &state) {
+    /* extensionLength, if given, counts what came of the extension of this chunk, and limits it */
+    inline void consumeHexNumber(std::string_view &data, uint64_t &state, unsigned int *extensionLength = nullptr) {
         while (data.length()) {
             unsigned char c = (unsigned char)data.data()[0];
 
@@ -96,6 +100,7 @@ namespace uWS {
                     }
                     state &= ~STATE_HAS_DIGIT;
                     state |= STATE_EXTENSION_MODE | STATE_EXTENSION_EXPECTS_NAME;
+                    if (extensionLength) *extensionLength = 0;
                     data.remove_prefix(1);
                     continue;
                 }
@@ -157,6 +162,11 @@ namespace uWS {
                     continue;
                 }
 
+                if (extensionLength && ++*extensionLength > MAX_CHUNK_EXTENSION_LENGTH) {
+                    state = STATE_IS_ERROR;
+                    return;
+                }
+
                 if (state & STATE_EXTENSION_EXPECTS_NAME) {
                     if (!isValidTokenChar(c)) {
                         state = STATE_IS_ERROR;
@@ -183,7 +193,7 @@ namespace uWS {
         }
     }
 
-    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false) {
+    static std::optional<std::string_view> getNextChunk(std::string_view &data, uint64_t &state, bool trailer = false, unsigned int *extensionLength = nullptr) {
         while (data.length()) {
             
             // Trailer fields are field lines as in the head (RFC 9112 7.1.2): a name of token characters, a colon,
@@ -213,7 +223,7 @@ namespace uWS {
                     } else if (chunkSize(state) == 2) {
                         // Inside the value, wait for \r
                         if (c == '\r') state = (state & ~STATE_SIZE_MASK) | 3;
-                        else if (c < 0x20 && c != '\t') { state = STATE_IS_ERROR; return std::nullopt; }
+                        else if ((c < 0x20 && c != '\t') || c == 0x7f) { state = STATE_IS_ERROR; return std::nullopt; }
                     } else if (chunkSize(state) == 3) {
                         // Expecting \n to terminate the field line
                         if (c == '\n') state = (state & ~STATE_SIZE_MASK) | 0;
@@ -238,7 +248,7 @@ namespace uWS {
             }
 
             if (!hasChunkSize(state)) {
-                consumeHexNumber(data, state);
+                consumeHexNumber(data, state, extensionLength);
                 if (isParsingInvalidChunkedEncoding(state)) {
                     return std::nullopt;
                 }
@@ -318,9 +328,10 @@ namespace uWS {
         std::optional<std::string_view> chunk;
         uint64_t *state;
         bool trailer;
+        unsigned int *extensionLength;
 
-        ChunkIterator(std::string_view *data, uint64_t *state, bool trailer = false) : data(data), state(state), trailer(trailer) {
-            chunk = uWS::getNextChunk(*data, *state, trailer);
+        ChunkIterator(std::string_view *data, uint64_t *state, bool trailer = false, unsigned int *extensionLength = nullptr) : data(data), state(state), trailer(trailer), extensionLength(extensionLength) {
+            chunk = uWS::getNextChunk(*data, *state, trailer, extensionLength);
         }
 
         ChunkIterator() {}
@@ -338,7 +349,7 @@ namespace uWS {
         }
 
         ChunkIterator &operator++() {
-            chunk = uWS::getNextChunk(*data, *state, trailer);
+            chunk = uWS::getNextChunk(*data, *state, trailer, extensionLength);
             return *this;
         }
     };

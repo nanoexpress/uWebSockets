@@ -21,11 +21,16 @@ static void require(bool ok, const std::string &what) {
 /* What a parser made of requests that came in the given reads. The data handler returns atEnd at the end of a request */
 struct Parsed {
     int requests = 0;
+    int tunnels = 0;
     int ends = 0;
     void *returned = nullptr;
     unsigned int err = 0;
     bool ancient = false;
     std::string url, fullUrl, query, last;
+    /* "Name;" of each header as it came, of all requests */
+    std::string names;
+    /* "name=value;" of each, of all requests */
+    std::string trailers;
 
     bool accepted() {
         return returned == (void *) 13;
@@ -40,17 +45,38 @@ static Parsed parse(std::vector<std::string> reads, void *atEnd = nullptr) {
         read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
         auto [err, returned] = parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&parsed](void *s, uWS::HttpRequest *req) -> void * {
             parsed.requests++;
+            parsed.tunnels += req->isTunnel();
             parsed.ancient = req->isAncient();
             parsed.url = req->getUrl();
             parsed.fullUrl = req->getFullUrl();
             parsed.query = req->getQuery();
             parsed.last = req->getHeader("last");
+            for (auto header = req->begin(); header != req->end(); ++header) {
+                std::string name((*header).first);
+                for (char &c : name) {
+                    require(c < 'A' || c > 'Z', "a name with a capital: " + name);
+                }
+                for (size_t i = 0; i < 64; i++) {
+                    if (header.capitals() >> i & 1) {
+                        require(i < name.length() && name[i] >= 'a' && name[i] <= 'z', "a capital in " + name + " that is no letter");
+                        name[i] ^= 32;
+                    }
+                }
+                parsed.names.append(name).append(";");
+            }
             return s;
-        }, [&parsed, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
+        }, [&parsed, &parser, atEnd](void *s, std::string_view, uint64_t remaining) -> void * {
+            require(!remaining || !parser.getTrailers(), "trailers before the end of the body");
             if (remaining) {
                 return s;
             }
             parsed.ends++;
+            if (parser.getTrailers()) {
+                require(parser.getTrailers()->size(), "no trailers are not told from none");
+                for (auto [name, value] : *parser.getTrailers()) {
+                    parsed.trailers.append(name).append("=").append(value).append(";");
+                }
+            }
             return atEnd ? atEnd : s;
         });
         parsed.err = err;
@@ -290,6 +316,67 @@ int main() {
     require(!parse({"GET / HTTP/1.1\r\nHost: a\r\n\r\n"}).ancient, "HTTP/1.1 is not ancient");
     require(!parse({"GET / HTTP/1.0\r\nHost\r\n\r\n"}).accepted(), "HTTP/1.0 with a field line without a colon");
     require(!parse({"GET / HTTP/1.1\r\n\r\n"}).accepted(), "HTTP/1.1 without Host");
+    require(parse({"GET / HTTP/1.1\r\n\r\n"}).err == uWS::HTTP_ERROR_400_NO_HOST, "the error of GET without Host");
+    require(parse({"HEAD / HTTP/1.1\r\n\r\n"}).err == uWS::HTTP_ERROR_400_NO_HOST_HEAD, "the error of HEAD without Host");
+
+    /* A request line that ended too early is refused, in any pieces: nothing that follows can complete it */
+    for (std::string request : {"GARBAGE\r\n\r\n", "GET\r\n", "GET /\r\nHost: a\r\n\r\n", "GET /\r\n\r\n", "\rGET / HTTP/1.1\r\nHost: a\r\n\r\n"}) {
+        for (size_t at = 1; at <= request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_400_BAD_REQUEST, "waited for the end of \"" + request + "\" cut at " + std::to_string(at));
+        }
+    }
+
+    /* The extension of a chunk may have 16384 bytes, whatever came with the chunks in front; beyond, 413. In any pieces */
+    for (auto [length, accept] : {std::pair{16384, true}, std::pair{16385, false}}) {
+        std::string request = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;" + std::string(16384, 'a') + "\r\nx\r\n0;" + std::string((size_t) length, 'a') + "\r\n\r\n";
+        for (size_t at : {request.length() - 5000, request.length() - 5, request.length() - 4, request.length() - 3, request.length()}) {
+            Parsed parsed = parse(cut(request, at));
+            require(accept ? parsed.accepted() && parsed.ends == 1 : parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_413_PAYLOAD_TOO_LARGE && !parsed.ends,
+                "a chunk extension of " + std::to_string(length) + " bytes cut at " + std::to_string(at));
+        }
+    }
+
+    /* The fields behind a chunked body come with its end, as they were sent, and are gone with the next request, in any
+     * pieces. A body has none mostly */
+    {
+        std::string post = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n";
+        std::string requests = post + "X-Sum: 1 \r\nSet-Cookie:a=b\r\nempty:\r\nX-Sum:\t 2\xe9\t\r\n\r\n" + post + "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n" + post + "Last: 3\r\n\r\n";
+        for (size_t at = 1; at <= requests.length(); at++) {
+            for (size_t next = at; next <= requests.length(); next += 7) {
+                Parsed parsed = parse({requests.substr(0, at), requests.substr(at, next - at), requests.substr(next)});
+                require(parsed.accepted() && parsed.requests == 4 && parsed.ends == 4 && parsed.trailers == "X-Sum=1;Set-Cookie=a=b;empty=;X-Sum=2\xe9;Last=3;",
+                    "trailers cut at " + std::to_string(at) + " and " + std::to_string(next) + ": " + parsed.trailers);
+            }
+        }
+        /* They are field lines as those of a head, and may not frame another message (RFC 9110 6.5.1) */
+        for (std::string line : {"Content-Length: 1", "transfer-ENCODING: chunked", "a: b\x7f", "a: b\x01", "a b: c", "a : b", ": b", "a", " a: b", "a: b\r\n c", "a: b\rc", "a: b\n"}) {
+            std::string request = post + line + "\r\n\r\n";
+            for (size_t at : {request.length(), request.length() - 3, request.length() - 5, post.length() + 1}) {
+                Parsed parsed = parse(cut(request, at));
+                require(parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_400_BAD_REQUEST && !parsed.ends, "the trailer " + line + " cut at " + std::to_string(at));
+            }
+        }
+        /* and have the limits of one: 16384 bytes with the empty line, and 1000 */
+        auto field = [](size_t length) {
+            return "a:" + std::string(length - 6, 'v') + "\r\n\r\n";
+        };
+        auto fields = [](int count) {
+            std::string section;
+            for (int i = 0; i < count; i++) {
+                section += "a:\r\n";
+            }
+            return section + "\r\n";
+        };
+        for (auto [section, accept] : {std::pair{field(16384), true}, {field(16385), false}, {field(40000), false}, {fields(1000), true}, {fields(1001), false}}) {
+            std::string request = post + section;
+            for (size_t at : {request.length(), request.length() - 1, request.length() - 5, post.length() + 2, post.length() + 3000}) {
+                Parsed parsed = parse(cut(request, at));
+                require(accept ? parsed.accepted() && parsed.ends == 1 && parsed.trailers.length() : parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE && !parsed.ends,
+                    "a trailer section of " + std::to_string(section.length()) + " bytes cut at " + std::to_string(at));
+            }
+        }
+    }
 
     /* A head may have 16384 bytes and 1000 field lines, as with Node.js; beyond, 431. In one read and in two */
     auto sized = [](size_t total) {
@@ -340,6 +427,64 @@ int main() {
         Parsed parsed = parse(cut(asterisk, at));
         require(parsed.accepted() && parsed.url == "*", "OPTIONS * cut at " + std::to_string(at));
     }
+
+    /* A name is handed out in lower case, with which of its first 64 letters were capitals, in any pieces */
+    {
+        std::string letters = "AbcDefGHIJKLMNOPqrstuvwxyZ-ABCDEFghijklmNOPQRSTUVWXYZ-aBcDeFgHiJkL";
+        require(letters.length() == 66, "letters");
+        std::string request, names;
+        for (int i = 0; i < 2; i++) {
+            request += "GET / HTTP/1.1\r\n";
+            for (std::string name : {"Host", "accept", "A", "b", "CONTENT-type", "X-Real-IP", "x_Real_iP", "D0G", "Sec-CH-UA-Platform-Version", "0-A-B!C-D"}) {
+                request += name + ": Value\r\n";
+                names += name + ";";
+            }
+            for (size_t length : {15, 16, 17, 31, 32, 33, 48, 63, 64}) {
+                request += letters.substr(0, length) + ":V\r\n";
+                names += letters.substr(0, length) + ";";
+            }
+            request += letters + ":V\r\n\r\n";
+            names += letters.substr(0, 64) + "kl;";
+        }
+        for (size_t at = 1; at <= request.length(); at++) {
+            for (size_t next = at; next <= request.length(); next += 37) {
+                Parsed parsed = parse({request.substr(0, at), request.substr(at, next - at), request.substr(next)});
+                require(parsed.accepted() && parsed.requests == 2 && parsed.names == names, "names cut at " + std::to_string(at) + " and " + std::to_string(next) + ": " + parsed.names);
+            }
+        }
+    }
+    {
+        std::string request = "GET / HTTP/1.1\r\nHost: a\r\n", names = "Host;";
+        for (int i = 0; i < 300; i++) {
+            std::string name = (i % 3 ? "X-Name" : "x-nAME") + std::to_string(i);
+            request += name + ": 1\r\n";
+            names += name + ";";
+        }
+        for (size_t at = 1; at <= request.length(); at += 3) {
+            require(parse(cut(request + "\r\n", at)).names == names, "300 names cut at " + std::to_string(at));
+        }
+    }
+
+    /* CONNECT names a host and a port in place of a path (RFC 9112 3.2.3), which no other method may, in any pieces */
+    for (std::string target : {"a:1", "example.com:443", "[::1]:80", "u:p@a:80"}) {
+        std::string request = "CONNECT " + target + " HTTP/1.1\r\nHost: a\r\n\r\n";
+        for (size_t at = 1; at <= request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.accepted() && parsed.tunnels == 1 && parsed.url == "/" && parsed.fullUrl == target, "CONNECT " + target + " cut at " + std::to_string(at));
+        }
+        for (std::string method : {"GET", "OPTIONS", "CONNECTS", "connect"}) {
+            require(!parse({method + request.substr(7)}).accepted(), method + " " + target);
+        }
+    }
+    for (std::string target : {"", " a:1", "*", "?a", "a<b:1", "a\"b:1", "a:1#b", "\xc3\xa9:1"}) {
+        require(!parse({"CONNECT " + target + " HTTP/1.1\r\nHost: a\r\n\r\n"}).accepted(), "CONNECT " + target);
+    }
+    /* A path or a URL is routed as that of any method */
+    for (std::string target : {"/a:1", "http://b/a:1"}) {
+        Parsed parsed = parse({"CONNECT " + target + " HTTP/1.1\r\nHost: a\r\n\r\n"});
+        require(parsed.accepted() && !parsed.tunnels && parsed.url == "/a:1", "CONNECT " + target + " is no tunnel");
+    }
+    require(parse({"CONNECT b:1/c://d HTTP/1.1\r\nHost: a\r\n\r\n"}).tunnels == 1, "only letters in front of :// are a scheme");
 
     /* The framing of a request is checked before its handler is called: a proxy in front may frame it otherwise
      * (RFC 9112 6.1, 6.3; RFC 9110 8.6) */

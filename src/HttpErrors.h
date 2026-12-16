@@ -27,7 +27,12 @@ enum HttpError {
     HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE = 2,
     HTTP_ERROR_400_BAD_REQUEST = 3,
     HTTP_ERROR_502_BAD_GATEWAY = 4,
-    HTTP_ERROR_408_REQUEST_TIMEOUT = 5
+    HTTP_ERROR_408_REQUEST_TIMEOUT = 5,
+    HTTP_ERROR_413_PAYLOAD_TOO_LARGE = 6,
+    /* A request without Host is answered as Node.js does: Date and an empty chunked body go behind these lines, or Date
+     * alone for HEAD */
+    HTTP_ERROR_400_NO_HOST = 7,
+    HTTP_ERROR_400_NO_HOST_HEAD = 8
 };
 
 #ifndef UWS_HTTPRESPONSE_NO_WRITEMARK
@@ -40,6 +45,9 @@ static constexpr std::string_view httpErrorResponses[] = {
     "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n<h1>Bad Request</h1><hr><i>uWebSockets/20 Server</i>",
     "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n<h1>Bad Gateway</h1><hr><i>uWebSockets/20 Server</i>",
     "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n<h1>Request Timeout</h1><hr><i>uWebSockets/20 Server</i>",
+    "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n<h1>Payload Too Large</h1><hr><i>uWebSockets/20 Server</i>",
+    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n",
+    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
 };
 
 #else
@@ -50,7 +58,10 @@ static constexpr std::string_view httpErrorResponses[] = {
     "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
     "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n",
     "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n",
-    "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n"
+    "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n",
+    "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n"
 };
 #endif
 

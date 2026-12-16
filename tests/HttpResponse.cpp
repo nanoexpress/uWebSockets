@@ -243,9 +243,9 @@ static std::string decodeChunked(std::string_view body) {
     std::abort();
 }
 
-/* Sends the bytes as they are and returns what comes back until the server closes the connection, or sends nothing
- * for half a second */
-static std::string exchange(int port, const std::string &bytes, bool &closed) {
+/* Sends the bytes as they are, and nothing more if it ends there, and returns what comes back until the server closes
+ * the connection, or sends nothing for half a second */
+static std::string exchange(int port, const std::string &bytes, bool &closed, bool end) {
     int fd = (int) ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -254,6 +254,9 @@ static std::string exchange(int port, const std::string &bytes, bool &closed) {
     if (::connect(fd, (sockaddr *) &addr, sizeof(addr)) != 0 || ::send(fd, bytes.data(), bytes.size(), 0) != (ssize_t) bytes.size()) {
         std::cerr << "exchange failed: " << std::strerror(errno) << std::endl;
         std::abort();
+    }
+    if (end) {
+        ::shutdown(fd, SHUT_WR);
     }
 
     timeval tv{};
@@ -272,9 +275,9 @@ static std::string exchange(int port, const std::string &bytes, bool &closed) {
 }
 
 /* The heads, without Date, and the bodies of the responses */
-static void expectExchange(int port, const std::string &bytes, std::string_view expected, bool expectClosed) {
+static void expectExchange(int port, const std::string &bytes, std::string_view expected, bool expectClosed, bool end = false) {
     bool closed;
-    std::string response = exchange(port, bytes, closed);
+    std::string response = exchange(port, bytes, closed, end);
     for (size_t date; (date = response.find("Date: ")) != std::string::npos; ) {
         response.erase(date, response.find("\r\n", date) + 2 - date);
     }
@@ -648,12 +651,36 @@ int main() {
         uWS::Loop::get()->defer([res, query = std::string(req->getQuery())]() {
             res->end(query);
         });
+    }).get("/silent", [](auto *res, auto * /*req*/) {
+        res->onAborted([]() {});
     }).get("/te", [](auto *res, auto * /*req*/) {
         res->writeHeader("Transfer-Encoding", "chunked");
         res->end("hello");
     }).get("/no-content", [](auto *res, auto * /*req*/) {
         res->writeStatus("204 No Content");
         res->end("ignored");
+    }).connect("/", [](auto *res, auto *req) {
+        if (req->getFullUrl() != "open:1") {
+            return req->setYield(true);
+        }
+        res->end("hello");
+    }).any("/trailers", [](auto *res, auto *req) {
+        /* ?w a part is written ahead, ?l with a length of the app, ?n no body in a 204, ?t the Transfer-Encoding of the app, ?c closes */
+        std::string_view how = req->getQuery();
+        if (how == "n") {
+            res->writeStatus("204 No Content");
+        } else if (how == "l") {
+            res->writeHeader("Content-Length", "5");
+        } else if (how == "t") {
+            res->writeHeader("Transfer-Encoding", "chunked");
+        } else if (how == "w") {
+            res->write("foo");
+        } else if (how == "e") {
+            res->tryEnd("he", 5);
+        }
+        res->endWithTrailers(how == "e" ? "llo" : "hello", "X-A: b\r\nX-C: d\r\n", how == "c");
+    }).any("/", [](auto *res, auto * /*req*/) {
+        res->end("any");
     }).get("/big", [&bigServed](auto *res, auto * /*req*/) {
         bigServed++;
         res->end(std::string(5000, 'x'));
@@ -735,11 +762,51 @@ int main() {
         expectExchange(port, "GET /write-end HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nuWebSockets: 20\r\nConnection: close\r\n\r\nfoo", true);
 
+        /* A request without Host is refused as Node.js does it, without a body for HEAD */
+        expectExchange(port, "GET /text HTTP/1.1\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", true);
+        expectExchange(port, "HEAD /text HTTP/1.1\r\n\r\n",
+            "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n", true);
+
+        /* A client that shuts its side down in the middle of a request, also one that is answered already, still reads why it
+         * gets no answer. Empty lines are no request, and nothing goes into an answer that has begun */
+        std::string badRequest(uWS::httpErrorResponses[uWS::HTTP_ERROR_400_BAD_REQUEST]);
+        std::string text = "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\nhello";
+        expectExchange(port, "GET /te", badRequest, true, true);
+        expectExchange(port, "GET /text HTTP/1.1\r\nHost: a\r\n\r\nGET /te", text + badRequest, true, true);
+        expectExchange(port, "POST /text HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nshort", text + badRequest, true, true);
+        expectExchange(port, "GET /silent HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nA: b\r\n", badRequest, true, true);
+        expectExchange(port, "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nshort",
+            "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 50\r\n\r\nshort", true, true);
+        expectExchange(port, "GET /text HTTP/1.1\r\nHost: a\r\n\r\n\r\n", text, true, true);
+        expectExchange(port, "\r\n", "", true, true);
+
+        /* CONNECT to a host goes to connect() only: what any() answers would say that the tunnel is open. To a path it is
+         * a method as any other */
+        expectExchange(port, "CONNECT open:1 HTTP/1.1\r\nHost: a\r\n\r\n", text, false);
+        expectExchange(port, "GET /text HTTP/1.1\r\nHost: a\r\n\r\nCONNECT closed:1 HTTP/1.1\r\nHost: a\r\n\r\n", text + badRequest, true);
+        expectExchange(port, "CONNECT /text HTTP/1.1\r\nHost: a\r\n\r\n", text, false);
+
         /* Framing: no body to HEAD and in a 204, the Transfer-Encoding of the app alone */
         expectExchange(port, "HEAD /text HTTP/1.1\r\nHost: a\r\n\r\nGET /no-content HTTP/1.1\r\nHost: a\r\n\r\nGET /te HTTP/1.1\r\nHost: a\r\n\r\n",
             "HTTP/1.1 200 OK\r\nuWebSockets: 20\r\nContent-Length: 5\r\n\r\n"
             "HTTP/1.1 204 No Content\r\nuWebSockets: 20\r\n\r\n"
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nuWebSockets: 20\r\n\r\n5\r\nhello\r\n0\r\n\r\n", false);
+
+        /* Trailers: behind chunks alone */
+        {
+            const std::string ok = "HTTP/1.1 200 OK\r\n", mark = "uWebSockets: 20\r\n", chunked = "Transfer-Encoding: chunked\r\n", sized = "Content-Length: 5\r\n";
+            const std::string rest = "5\r\nhello\r\n0\r\nX-A: b\r\nX-C: d\r\n\r\n";
+            auto get = [](std::string_view how, std::string_view version = "1.1") {
+                return "GET /trailers?" + std::string(how) + " HTTP/" + std::string(version) + "\r\nHost: a\r\n\r\n";
+            };
+            expectExchange(port, get("") + get("w") + get("t") + get("l") + get("e") + get("n") + "HEAD" + get("").substr(3) + get("c") + get(""),
+                ok + mark + chunked + "\r\n" + rest + ok + mark + chunked + "\r\n3\r\nfoo\r\n" + rest + ok + chunked + mark + "\r\n" + rest +
+                ok + sized + mark + "\r\nhello" + ok + mark + sized + "\r\nhello" + "HTTP/1.1 204 No Content\r\n" + mark + "\r\n" + ok + mark + "\r\n" +
+                ok + "Connection: close\r\n" + mark + chunked + "\r\n" + rest, true);
+            expectExchange(port, get("", "1.0"), ok + mark + sized + "\r\nhello", true);
+            expectExchange(port, get("w", "1.0"), ok + mark + "\r\nfoohello", true);
+        }
 
         /* A file is a body like any other: what was asked behind it comes after it, and HEAD gets none of it. When it is
          * shorter than the head said, the connection closes */

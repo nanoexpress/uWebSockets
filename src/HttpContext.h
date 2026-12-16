@@ -165,7 +165,12 @@ private:
              * They go behind the corked responses to the requests in front, and not into one that has begun. */
             int begun = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_STATUS_CALLED;
             if ((((HttpResponseData<SSL> *) us_socket_ext(SSL, s))->state & begun) != begun) {
-                ((AsyncSocket<SSL> *) s)->write(httpErrorResponses[err].data(), (int) httpErrorResponses[err].length());
+                std::string response(httpErrorResponses[err]);
+                if (err == HTTP_ERROR_400_NO_HOST || err == HTTP_ERROR_400_NO_HOST_HEAD) {
+                    response.append(((AsyncSocket<SSL> *) s)->getLoopData()->dateLine, 37);
+                    response += err == HTTP_ERROR_400_NO_HOST ? "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n" : "\r\n";
+                }
+                ((AsyncSocket<SSL> *) s)->write(response.data(), (int) response.length());
             }
             ((AsyncSocket<SSL> *) s)->uncork();
             us_socket_shutdown(SSL, s);
@@ -241,6 +246,10 @@ private:
                 /* Route the method and URL */
                 selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
                 if (!selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl())) {
+                    if (httpRequest->isTunnel()) {
+                        refuse((us_socket_t *) s, HTTP_ERROR_400_BAD_REQUEST);
+                        return nullptr;
+                    }
                     /* We have to force close this socket as we have no handler for it */
                     us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
                     return nullptr;
@@ -528,12 +537,15 @@ private:
             return handleHeld(s);
         });
 
-        /* Handle FIN, HTTP does not support half-closed sockets, so simply close */
+        /* Handle FIN, HTTP does not support half-closed sockets, so simply close. A client that ended in the middle of a
+         * request may still read why it gets no answer */
         us_socket_context_on_end(SSL, getSocketContext(), [](us_socket_t *s) {
 
-            /* We do not care for half closed sockets */
-            AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
-            return asyncSocket->close();
+            if (((HttpResponseData<SSL> *) us_socket_ext(SSL, s))->isInsideRequest()) {
+                refuse(s, HTTP_ERROR_400_BAD_REQUEST);
+                return s;
+            }
+            return ((AsyncSocket<SSL> *) s)->close();
 
         });
 
@@ -643,8 +655,12 @@ public:
             }
         }
 
-        httpContextData->currentRouter->add(methods, pattern, [handler = std::move(handler), parameterOffsets = std::move(parameterOffsets)](auto *r) mutable {
+        httpContextData->currentRouter->add(methods, pattern, [handler = std::move(handler), parameterOffsets = std::move(parameterOffsets), isAny = method == "*"](auto *r) mutable {
             auto user = r->getUserData();
+            /* A tunnel goes to connect() only: what any() answers would say that it is open */
+            if (isAny && user.httpRequest->isTunnel()) {
+                return false;
+            }
             user.httpRequest->setYield(false);
             user.httpRequest->setParameters(r->getParameters());
             user.httpRequest->setParameterOffsets(&parameterOffsets);
