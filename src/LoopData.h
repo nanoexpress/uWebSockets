@@ -76,7 +76,7 @@ public:
             "Jan", "Feb", "Mar", "Apr", "May", "Jun",
             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
         };
-        snprintf(date, 32, "%.3s, %.2u %.3s %.4u %.2u:%.2u:%.2u GMT",
+        snprintf(dateLine, sizeof(dateLine), "Date: %.3s, %.2u %.3s %.4u %.2u:%.2u:%.2u GMT\r\n",
             wday_name[tstruct.tm_wday],
             tstruct.tm_mday % 99,
             mon_name[tstruct.tm_mon],
@@ -86,7 +86,8 @@ public:
             tstruct.tm_sec % 99);
     }
 
-    char date[32];
+    /* The Date of a response as it is written, 37 characters */
+    char dateLine[38];
     time_t cacheTimepoint = 0;
 
     /* Be silent */
