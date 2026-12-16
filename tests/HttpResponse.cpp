@@ -14,6 +14,7 @@
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <string>
 #include <tuple>
 #include <string_view>
@@ -430,7 +431,53 @@ static int makeFile(const std::string &content) {
     return fd;
 }
 
+/* Random operations on what waits to be sent, against a string that holds just that. What was sent may stay in front of
+ * it, but must not make it grow */
+static void expectBackPressure() {
+    std::mt19937 random(1);
+    for (int round = 0; round < 400; round++) {
+        uWS::BackPressure waiting;
+        std::string expected;
+        size_t most = round % 4 ? 300 : 70000, needed = 0;
+        for (int i = 0; i < 300; i++) {
+            std::string part(random() % most, (char) ('a' + i % 26));
+            unsigned int operation = random() % 8;
+            if (operation < 3) {
+                waiting.append(part.data(), part.length());
+                expected += part;
+            } else if (operation == 3) {
+                /* Room for the parser behind requests that are held, and off again */
+                waiting.resize(expected.length() + part.length() + 32);
+                memcpy((char *) waiting.data() + expected.length(), part.data(), part.length());
+                expected += part;
+                waiting.resize(expected.length());
+            } else if (operation == 4) {
+                waiting.reserve(expected.length() + part.length());
+            } else if (expected.length()) {
+                /* A socket clears it when nothing is left */
+                size_t sent = random() % expected.length();
+                waiting.erase((unsigned int) sent);
+                expected.erase(0, sent);
+            }
+            needed = std::max(needed, waiting.totalLength() + part.length());
+            if (std::string_view(waiting.data(), waiting.length()) != expected || waiting.buffer.capacity() > 2 * needed + 64) {
+                std::cerr << "wrong backpressure, or too much memory for it, in round " << round << std::endl;
+                std::abort();
+            }
+        }
+        /* A WebSocket takes it over */
+        uWS::BackPressure moved(std::move(waiting));
+        if (std::string_view(moved.data(), moved.length()) != expected) {
+            std::cerr << "wrong backpressure once moved, in round " << round << std::endl;
+            std::abort();
+        }
+    }
+    std::cout << "OK backpressure" << std::endl;
+}
+
 int main() {
+    expectBackPressure();
+
     uWS::App app;
     uWS::Loop *loop = uWS::Loop::get();
     int port = 0;

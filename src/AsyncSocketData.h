@@ -26,47 +26,62 @@ namespace uWS {
 struct BackPressure {
     std::string buffer;
     unsigned int pendingRemoval = 0;
+    /* What was sent and is no longer counted stays in front until room is needed behind it: to move the rest down at
+     * every drain copied a body of 1 MB several times over, for a client that takes it slowly */
+    size_t removed = 0;
     BackPressure(BackPressure &&other) {
         buffer = std::move(other.buffer);
         pendingRemoval = other.pendingRemoval;
+        removed = other.removed;
     }
     BackPressure() = default;
     void append(const char *data, size_t length) {
+        makeRoom(length);
         buffer.append(data, length);
     }
     void erase(unsigned int length) {
         pendingRemoval += length;
         /* Always erase a minimum of 1/32th the current backpressure */
-        if (pendingRemoval > (buffer.length() >> 5)) {
-            /* Move the rest down in place: a new string would cost an allocation, a free and,
-             * for large buffers, fresh page faults on every drain */
-            buffer.erase(0, pendingRemoval);
+        if (pendingRemoval > (totalLength() >> 5)) {
+            removed += pendingRemoval;
             pendingRemoval = 0;
         }
     }
     size_t length() {
-        return buffer.length() - pendingRemoval;
+        return totalLength() - pendingRemoval;
     }
     /* Only used in AsyncSocket::write - what about replacing it with the other functions like erase(length())? */
     void clear() {
         pendingRemoval = 0;
+        removed = 0;
         buffer.clear();
         buffer.shrink_to_fit();
     }
     /* Only used by AsyncSocket::write (optionally) before append */
     void reserve(size_t length) {
-        buffer.reserve(length + pendingRemoval);
+        makeRoom(length - this->length());
+        buffer.reserve(length + pendingRemoval + removed);
     }
     /* Only used by getSendBuffer as last resort */
     void resize(size_t length) {
-        buffer.resize(length + pendingRemoval);
+        makeRoom(length - this->length());
+        buffer.resize(length + pendingRemoval + removed);
     }
     const char *data() {
-        return buffer.data() + pendingRemoval;
+        return buffer.data() + removed + pendingRemoval;
     }
     /* The total length, incuding pending removal */
     size_t totalLength() {
-        return buffer.length();
+        return buffer.length() - removed;
+    }
+
+private:
+    /* Before the buffer grows by length: rather than into a larger one, what waits moves down to its start */
+    void makeRoom(size_t length) {
+        if (removed && buffer.length() + length > buffer.capacity()) {
+            buffer.erase(0, removed);
+            removed = 0;
+        }
     }
 };
 
