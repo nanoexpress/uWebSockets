@@ -18,16 +18,26 @@
 #ifndef UWS_RAWSOCKET_H
 #define UWS_RAWSOCKET_H
 
-/* A connection that HttpResponse::upgradeRaw took out of HTTP: bytes both ways. Each direction ends on its own, over TLS
- * as well, nothing times out, and the app's close() leaves it alone */
+/* A connection that HttpResponse::upgradeRaw took out of HTTP, or one that RawClient opened: bytes both ways. Each
+ * direction ends on its own, over TLS as well, nothing times out, and the app's close() leaves it alone */
 
 #include <algorithm>
 #include <cerrno>
 #include <climits>
+#include <cstring>
+#include <string>
 #include <string_view>
 
 #include "AsyncSocket.h"
+#include "Loop.h"
 #include "MoveOnlyFunction.h"
+
+#ifdef _WIN32
+#include <afunix.h>
+#else
+#include <arpa/inet.h>
+#include <sys/un.h>
+#endif
 
 #ifdef LIBUS_USE_OPENSSL
 #include <openssl/err.h>
@@ -81,7 +91,12 @@ private:
     }
 
 public:
-    /* What upgradeRaw was given. The close handler is the last to see it */
+    /* Whether RawClient is still at opening it: then close() is the only other function to call */
+    bool isConnecting() {
+        return !us_socket_is_established(SSL, (us_socket_t *) this);
+    }
+
+    /* What upgradeRaw or connect was given. The close handler is the last to see it */
     void *getUserData() {
         return getRawSocketData()->userData;
     }
@@ -119,6 +134,12 @@ public:
         if (isOurs) {
             Super::uncork();
         }
+    }
+
+    /* Sends what the handler that is running has written, the rest of which is not sent as one: for a handler that calls
+     * others, who may want to cork sockets of their own */
+    void uncork() {
+        Super::uncork();
     }
 
     /* Ends what we send, over TLS with a close_notify. Returns false while not all that was written has left: then it is
@@ -190,6 +211,7 @@ struct RawSocketContext {
     template <bool> friend struct TemplatedApp;
     template <bool> friend struct HttpContext;
     template <bool> friend struct HttpResponse;
+    friend struct RawClient;
 private:
     RawSocketContext() = delete;
 
@@ -364,6 +386,77 @@ private:
             getBehavior()->open(rawSocket, head);
         });
         return (us_socket_t *) rawSocket;
+    }
+};
+
+/* Opens connections, without TLS. The handlers are called as for those of an app: open once there is a connection, or
+ * close with true when there will be none */
+struct RawClient {
+private:
+    RawSocketContext<false> *context;
+
+    RawSocket<false> *init(us_socket_t *s, void *userData) {
+        if (s) {
+            new (us_socket_ext(0, s)) RawSocketData<false>(AsyncSocketData<false>(), userData);
+        }
+        return (RawSocket<false> *) s;
+    }
+
+public:
+    RawClient(RawSocketBehavior<false> &&behavior) {
+        us_socket_context_t *socketContext = us_create_socket_context(0, (us_loop_t *) Loop::get(), sizeof(RawSocketBehavior<false>), {});
+        context = (RawSocketContext<false> *) socketContext;
+        new (context->getBehavior()) RawSocketBehavior<false>(std::move(behavior));
+        context->init();
+
+        us_socket_context_on_open(0, socketContext, [](us_socket_t *s, int, char *, int) {
+            /* uSockets takes a socket that failed to connect at once for one that is connected */
+            struct sockaddr_storage address;
+            socklen_t length = sizeof(address);
+            if (getpeername(us_poll_fd((us_poll_t *) s), (struct sockaddr *) &address, &length)) {
+                return us_socket_close(0, s, 0, nullptr);
+            }
+#ifdef UWS_REMOTE_ADDRESS_USERSPACE
+            AsyncSocketData<false> *data = (AsyncSocketData<false> *) us_socket_ext(0, s);
+            /* A Unix domain socket has none */
+            if (address.ss_family != AF_UNIX) {
+                data->remoteAddressLength = sizeof(data->remoteAddress);
+                us_socket_remote_address(0, s, data->remoteAddress, &data->remoteAddressLength);
+            }
+#endif
+            return ((RawSocketContext<false> *) us_socket_context(0, s))->open((RawSocket<false> *) s, {});
+        });
+        us_socket_context_on_connect_error(0, socketContext, [](us_socket_t *s, int) {
+            return us_socket_close(0, s, 0, nullptr);
+        });
+    }
+
+    RawClient(const RawClient &) = delete;
+    RawClient &operator=(const RawClient &) = delete;
+
+    /* Closes all connections */
+    ~RawClient() {
+        us_socket_context_close(0, context->getSocketContext());
+        context->free();
+    }
+
+    /* To an IPv4 or IPv6 address: a name is not looked up, which would block. Returns nullptr when it is not an address,
+     * or when the system has no socket for it: then no handler is called */
+    RawSocket<false> *connect(const std::string &address, int port, void *userData) {
+        unsigned char binary[16];
+        /* (the zone of a link-local address is for getaddrinfo, in uSockets) */
+        if (inet_pton(AF_INET, address.c_str(), binary) != 1 && inet_pton(AF_INET6, address.substr(0, address.find('%')).c_str(), binary) != 1) {
+            return nullptr;
+        }
+        return init(us_socket_context_connect(0, context->getSocketContext(), address.c_str(), port, nullptr, 0, sizeof(RawSocketData<false>)), userData);
+    }
+
+    /* To a unix domain socket. Returns nullptr also when the path is longer than one can be */
+    RawSocket<false> *connect(const std::string &path, void *userData) {
+        if (path.length() >= sizeof(sockaddr_un::sun_path) || strlen(path.c_str()) != path.length()) {
+            return nullptr;
+        }
+        return init(us_socket_context_connect_unix(0, context->getSocketContext(), path.c_str(), 0, sizeof(RawSocketData<false>)), userData);
     }
 };
 
