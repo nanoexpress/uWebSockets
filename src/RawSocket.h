@@ -416,6 +416,13 @@ public:
             if (getpeername(us_poll_fd((us_poll_t *) s), (struct sockaddr *) &address, &length)) {
                 return us_socket_close(0, s, 0, nullptr);
             }
+#ifndef _WIN32
+            /* For a Unix socket path nobody listens on, uSockets gives one whose peer has already left */
+            char next;
+            if (address.ss_family == AF_UNIX && !recv(us_poll_fd((us_poll_t *) s), &next, 1, MSG_PEEK)) {
+                return us_socket_close(0, s, 0, nullptr);
+            }
+#endif
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
             AsyncSocketData<false> *data = (AsyncSocketData<false> *) us_socket_ext(0, s);
             /* A Unix domain socket has none */
