@@ -646,6 +646,9 @@ public:
         /* Grab the httpContext from res */
         HttpContext<SSL> *httpContext = (HttpContext<SSL> *) us_socket_context(SSL, (struct us_socket_t *) this);
 
+        /* A socket corked again behind an overflow goes on as it was before that: uncorked */
+        Super::sendCorkedAgain(us_socket_context(SSL, (us_socket_t *) this));
+
         /* What stopped the reading was of HTTP */
         Super::startReading(AsyncSocketData<SSL>::PAUSE | AsyncSocketData<SSL>::HELD_REQUESTS);
 
@@ -724,6 +727,7 @@ public:
         bool isParsed = httpContextData->parsedSocket == this;
 
         /* The responses before this one */
+        Super::sendCorkedAgain(us_socket_context(SSL, (us_socket_t *) this));
         Super::uncork();
 
         AsyncSocketData<SSL> asyncSocketData(std::move((AsyncSocketData<SSL> &) *httpResponseData));

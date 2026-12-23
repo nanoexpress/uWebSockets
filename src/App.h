@@ -328,6 +328,7 @@ public:
 
     /* Closes all sockets including listen sockets. */
     TemplatedApp &&close() {
+        AsyncSocket<SSL>::sendCorkedAgain((struct us_socket_context_t *) httpContext);
         us_socket_context_close(SSL, (struct us_socket_context_t *) httpContext);
         for (void *webSocketContext : webSocketContexts) {
             us_socket_context_close(SSL, (struct us_socket_context_t *) webSocketContext);
