@@ -109,6 +109,18 @@ private:
         setsockopt(us_poll_fd((us_poll_t *) this), level, name, (const char *) &value, sizeof(value));
     }
 
+public:
+    /* Before sockets of this context are closed or adopted: sends what waits in the cork buffer for the one that was
+     * corked again, if it is of this context, which goes on uncorked */
+    static void sendCorkedAgain(us_socket_context_t *context) {
+        LoopData *loopData = (LoopData *) us_loop_ext(us_socket_context_loop(SSL, context));
+        us_socket_t *s = (us_socket_t *) loopData->corkedAgain;
+        if (s && us_socket_context(SSL, s) == context) {
+            loopData->corkedAgain = nullptr;
+            ((AsyncSocket *) s)->uncork();
+        }
+    }
+
 protected:
     /* Returns SSL pointer or FD as pointer */
     void *getNativeHandle() {
@@ -137,6 +149,7 @@ protected:
 
     /* Immediately close socket */
     us_socket_t *close() {
+        sendCorkedAgain(us_socket_context(SSL, (us_socket_t *) this));
         return us_socket_close(SSL, (us_socket_t *) this, 0, nullptr);
     }
 
@@ -236,23 +249,33 @@ protected:
     /* Returns the text representation of an IPv4 or IPv6 address */
     std::string_view addressAsText(std::string_view binary) {
         static thread_local char buf[64];
-        int ipLength = 0;
 
         if (!binary.length()) {
             return {};
         }
 
         unsigned char *b = (unsigned char *) binary.data();
+        char *end = buf;
 
+        /* By hand: snprintf takes thousands of instructions for an address */
         if (binary.length() == 4) {
-            ipLength = snprintf(buf, 64, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            for (int i = 0; i < 4; i++) {
+                if (i) *end++ = '.';
+                if (b[i] > 99) *end++ = (char) ('0' + b[i] / 100);
+                if (b[i] > 9) *end++ = (char) ('0' + b[i] / 10 % 10);
+                *end++ = (char) ('0' + b[i] % 10);
+            }
         } else {
-            ipLength = snprintf(buf, 64, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
-                b[12], b[13], b[14], b[15]);
+            for (int i = 0; i < 16; i++) {
+                char *digits = buf + i / 2 * 5 + i % 2 * 2;
+                digits[0] = "0123456789abcdef"[b[i] >> 4];
+                digits[1] = "0123456789abcdef"[b[i] & 15];
+                digits[2] = ':';
+            }
+            end = buf + 39;
         }
 
-        return {buf, (unsigned int) ipLength};
+        return {buf, (size_t) (end - buf)};
     }
 
     /* Returns the remote IP address or empty string on failure */

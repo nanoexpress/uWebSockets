@@ -116,6 +116,7 @@ private:
      * whether all of the body is here */
     const char *bodyStart;
     const char *receivedEnd;
+    std::string_view keptHeaders;
     HeaderLookupFilter bf;
     std::pair<int, std::string_view *> currentParameters;
     std::map<std::string, unsigned short, std::less<>> *currentParameterOffsets = nullptr;
@@ -131,6 +132,12 @@ private:
         headers = manyHeaders.get();
         lastHeader = headers + UWS_HTTP_MAX_HEADERS_COUNT + 1;
         return true;
+    }
+
+    /* From the first name to the empty line, where they were received */
+    std::string_view headerBytes() {
+        const char *first = headers[1].key.data();
+        return headers[1].key.length() ? std::string_view(first, bodyStart - first) : std::string_view();
     }
 
 public:
@@ -179,6 +186,22 @@ public:
 
     HeaderIterator end() {
         return {nullptr};
+    }
+
+    /* Whether more came in the same read behind the headers: the body, or without one another request, or its beginning */
+    bool isFollowed() {
+        return bodyStart < receivedEnd;
+    }
+
+    /* For whoever makes something of the headers and keeps it for a request behind this one in the same read, whose headers
+     * may be the same: it was made of these */
+    void keepHeaders() {
+        keptHeaders = headerBytes();
+    }
+
+    /* Whether the headers are byte for byte those kept in this read, but for the capitals of their names, see capitals() */
+    bool hasKeptHeaders() {
+        return !keptHeaders.empty() && keptHeaders == headerBytes();
     }
 
     /* If you do not want to handle this route */
@@ -947,6 +970,7 @@ private:
         data[length] = '\r';
         data[length + 1] = 'a'; /* Anything that is not \n, to trigger "invalid request" */
         req->receivedEnd = data + length;
+        req->keptHeaders = {};
 
         for (unsigned int consumed; length && (consumed = getHeaders(data, data + length, req, reserved, err)); ) {
             data += consumed;
