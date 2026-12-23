@@ -637,11 +637,11 @@ public:
             return;
         }
 
-        /* Record this route's parameter offsets */
+        /* Record this route's parameter offsets: as for the router, only a segment that begins with : is a parameter */
         std::map<std::string, unsigned short, std::less<>> parameterOffsets;
         unsigned short offset = 0;
-        for (unsigned int i = 0; i < pattern.length(); i++) {
-            if (pattern[i] == ':') {
+        for (unsigned int i = 1; i < pattern.length(); i++) {
+            if (pattern[i] == ':' && pattern[i - 1] == '/') {
                 i++;
                 unsigned int start = i;
                 while (i < pattern.length() && pattern[i] != '/') {
