@@ -994,6 +994,13 @@ public:
         internalEnd(data, data.length(), false, true, closeConnection);
     }
 
+    /* End a body whose parts tryEnd() took, short of the length its head announced: the connection goes on with the next
+     * request, as with Node.js, where end() leaves it to time out. The client takes what follows for the rest of the body */
+    void endShort() {
+        markDone();
+        waitForClient();
+    }
+
     /* Try and end the response. Returns [true, true] on success.
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
