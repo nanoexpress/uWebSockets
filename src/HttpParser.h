@@ -351,6 +351,9 @@ typedef std::vector<std::pair<std::string_view, std::string_view>> TrailerFields
 struct HttpParser {
 
 private:
+    /* A larger chunk of a body is not moved to the one before it, see gathersChunks */
+    static const size_t MAX_MOVED_CHUNK = 8192;
+
     /* What came of a head, or of a trailer section, that is not all here */
     std::string fallback;
     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
@@ -863,15 +866,39 @@ private:
     UWS_HTTP_NOINLINE void *consumeChunks(char *&data, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
         std::string_view dataToConsume(data, length);
         const char *trailerSection = remainingStreamingBytes & STATE_TRAILER_MODE ? data : nullptr;
+        std::string_view gathered;
+        /* The remaining length is practically infinity until the zero size chunk, which ends the message below. What follows
+         * the gathered bytes is read already: to the handler the body is still coming in */
+        auto emit = [&]() {
+            uint64_t state = remainingStreamingBytes;
+            remainingStreamingBytes |= STATE_IS_CHUNKED;
+            void *returnedUser = dataHandler(user, gathered, UINT64_MAX);
+            if (returnedUser == user) {
+                remainingStreamingBytes = state;
+            }
+            return returnedUser;
+        };
         for (auto chunk : uWS::ChunkIterator(&dataToConsume, &remainingStreamingBytes, true, &chunkExtensionLength)) {
-            /* The remaining length is practically infinity until the zero size chunk, which ends the message below */
-            if (chunk.length()) {
-                void *returnedUser = dataHandler(user, chunk, UINT64_MAX);
+            if (gathersChunks && gathered.length() && chunk.length() && chunk.length() <= MAX_MOVED_CHUNK) {
+                memmove((char *) gathered.data() + gathered.length(), chunk.data(), chunk.length());
+                gathered = {gathered.data(), gathered.length() + chunk.length()};
+                continue;
+            }
+            if (gathered.length()) {
+                void *returnedUser = emit();
                 if (returnedUser != user) {
                     return returnedUser;
                 }
-            } else {
+            }
+            gathered = chunk;
+            if (!chunk.length()) {
                 trailerSection = dataToConsume.data();
+            }
+        }
+        if (gathered.length()) {
+            void *returnedUser = emit();
+            if (returnedUser != user) {
+                return returnedUser;
             }
         }
         if (isParsingInvalidChunkedEncoding(remainingStreamingBytes)) {
@@ -1085,6 +1112,10 @@ private:
     }
 
 public:
+    /* Whether small chunks of a body are moved together, over the sizes between them, and emitted as one: a call into
+     * JavaScript costs more than moving them does */
+    bool gathersChunks = false;
+
     /* Whether the body of a request is still coming in */
     bool isStreamingBody() {
         return remainingStreamingBytes;
