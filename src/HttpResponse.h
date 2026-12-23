@@ -1260,9 +1260,16 @@ public:
     void onDataV2(MoveOnlyFunction<void(std::string_view, uint64_t)> &&handler) {
         HttpResponseData<SSL> *data = getHttpResponseData();
         data->inStream = std::move(handler);
+        data->gathersChunks = false;
 
         /* Always reset this counter here */
         data->received_bytes_per_timeout = 0;
+    }
+
+    /* For the read handler just attached, which need not know where the chunks of a body begin and end: small ones that came
+     * in together are given to it as one */
+    void gatherChunks() {
+        getHttpResponseData()->gathersChunks = true;
     }
 };
 
