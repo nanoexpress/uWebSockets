@@ -20,6 +20,7 @@
 #ifndef UWS_QUERYPARSER_H
 #define UWS_QUERYPARSER_H
 
+#include <string>
 #include <string_view>
 #include <cstring>
 #include <cstdint>
@@ -125,7 +126,7 @@ namespace uWS {
     }
 
     /* Checks the statement starting at offset p (first char already matched), sets value if it is key */
-    static inline bool matchQueryStatement(std::string_view key, std::string_view rawQuery, size_t p, std::string_view &value) {
+    static inline bool matchQueryStatement(std::string_view key, std::string_view rawQuery, size_t p, std::string_view &value, std::string *copy) {
         if (rawQuery.length() - p < key.length() || !equalQueryKey(rawQuery.data() + p, key.data(), key.length())) {
             return false;
         }
@@ -178,8 +179,13 @@ namespace uWS {
 #endif
         for (; i < length && in[i] != '&'; i++) {
             if (in[i] == '%' || in[i] == '+' || !in[i]) {
-                size_t valueEnd = rawQuery.find('&', end + 1);
-                value = decodeQueryValue(rawQuery.substr(end + 1, valueEnd - end - 1), (unsigned int) i);
+                size_t valueEnd = rawQuery.find('&', end + 1 + i);
+                value = rawQuery.substr(end + 1, valueEnd - end - 1);
+                if (copy) {
+                    copy->assign(value);
+                    value = *copy;
+                }
+                value = decodeQueryValue(value, (unsigned int) i);
                 return true;
             }
         }
@@ -187,8 +193,9 @@ namespace uWS {
         return true;
     }
 
-    /* Takes raw query including initial '?' sign. Will inplace decode, so input will mutate */
-    static inline std::string_view getDecodedQueryValue(std::string_view key, std::string_view rawQuery) {
+    /* Takes the raw query including the initial '?'. Decode in place unless given storage
+     * for a copy. A value that needs no decoding is returned as a view either way. */
+    static inline std::string_view getDecodedQueryValue(std::string_view key, std::string_view rawQuery, std::string *copy = nullptr) {
 
         /* Can't have a value without a key */
         if (!key.length()) {
@@ -203,7 +210,7 @@ namespace uWS {
         }
 
         std::string_view value;
-        if (data[1] == key[0] && matchQueryStatement(key, rawQuery, 1, value)) {
+        if (data[1] == key[0] && matchQueryStatement(key, rawQuery, 1, value, copy)) {
             return value;
         }
 
@@ -213,7 +220,7 @@ namespace uWS {
         /* Block scan for (data[p - 1] == '&' && data[p] == key[0]), the last block overlaps the previous */
         auto matchMask = [&](uint32_t mask, size_t block) {
             for (; mask; mask &= mask - 1) {
-                if (matchQueryStatement(key, rawQuery, block + (size_t) __builtin_ctz(mask), value)) {
+                if (matchQueryStatement(key, rawQuery, block + (size_t) __builtin_ctz(mask), value, copy)) {
                     return true;
                 }
             }
@@ -260,7 +267,7 @@ namespace uWS {
 #endif
         for (const char *amp; (amp = (const char *) memchr(data + p - 1, '&', length - p + 1)); ) {
             p = (size_t) (amp - data) + 2;
-            if (p <= length && data[p - 1] == key[0] && matchQueryStatement(key, rawQuery, p - 1, value)) {
+            if (p <= length && data[p - 1] == key[0] && matchQueryStatement(key, rawQuery, p - 1, value, copy)) {
                 return value;
             }
         }
