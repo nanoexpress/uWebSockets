@@ -1143,6 +1143,13 @@ public:
         return getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
     }
 
+    /* Whether what ends this response may close the connection at once, unless it is told to: as closesConnection(), and
+     * where that is known only as the head is written, to HTTP/1.0 (a response without a length or a body closes) and with
+     * a Transfer-Encoding of the application (one that has no body closes) */
+    bool mayClose() {
+        return getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_ANCIENT | HttpResponseData<SSL>::HTTP_CODING_WRITTEN);
+    }
+
     /* Closes the connection once this response is sent, whatever ends it, as end(data, true) does,
      * but writes nothing: Connection: close is to be written with the other headers. end(data, true)
      * does not write it again then */
