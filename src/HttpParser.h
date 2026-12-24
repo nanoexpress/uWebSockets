@@ -264,6 +264,16 @@ public:
         return std::string_view(nullptr, 0);
     }
 
+    /* Whether one of the Expect fields holds 100-continue, a list in any case (RFC 9110 10.1.1) */
+    bool expectsContinue() {
+        for (Header *h = headers; (++h)->key.length(); ) {
+            if (h->key == "expect" && hasToken(h->value, "100-continue")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /* The path, which is what routes match */
     std::string_view getUrl() {
         return path;

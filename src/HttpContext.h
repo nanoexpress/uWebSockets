@@ -687,8 +687,7 @@ public:
             user.httpRequest->setParameterOffsets(&parameterOffsets);
 
             /* Middleware? Automatically respond to expectations */
-            std::string_view expect = user.httpRequest->getHeader("expect");
-            if (expect.length() && expect == "100-continue") {
+            if (user.httpRequest->getHeader("expect").data() && user.httpRequest->expectsContinue()) {
                 user.httpResponse->writeContinue();
             }
 
