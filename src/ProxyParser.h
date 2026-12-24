@@ -22,6 +22,8 @@
 
 #ifdef UWS_WITH_PROXY
 
+#include <memory>
+
 namespace uWS {
 
 struct proxy_hdr_v2 {
@@ -68,46 +70,52 @@ T _cond_byte_swap(T value) {
 
 struct ProxyParser {
 private:
-    union proxy_addr addr = {};
-    /* We must always consume all PROXY v2 data, even if done, but we may not overwrite our 
-     * parsed-out data one read for the first time. This property mainly fixes L4 TCP-only
-     * proxying where no HTTP-level cleaning is applied. */
-    bool done = false;
+    struct Source {
+        union proxy_addr addr;
+        uint8_t family;
+    };
 
-    /* Default family of 0 signals no proxy address */
-    uint8_t family = 0;
+    /* Empty until PROXY v2 data came, as most connections have none. We must always consume all of that, even if
+     * we have it, but we may not overwrite our parsed-out data once read for the first time. This mainly fixes
+     * L4 TCP-only proxying where no HTTP-level cleaning is applied. */
+    std::unique_ptr<Source> source;
+
+    /* A family of 0 signals no proxy address */
+    uint8_t getFamily() {
+        return source ? source->family : 0;
+    }
 
 public:
     /* Returns 4 or 16 bytes source address */
     std::string_view getSourceAddress() {
 
         // UNSPEC family and protocol
-        if (family == 0) {
+        if (getFamily() == 0) {
             return {};
         }
 
-        if ((family & 0xf0) >> 4 == 1) {
+        if ((getFamily() & 0xf0) >> 4 == 1) {
             /* Family 1 is INET4 */
-            return {(char *) &addr.ipv4_addr.src_addr, 4};
+            return {(char *) &source->addr.ipv4_addr.src_addr, 4};
         } else {
             /* Family 2 is INET6 */
-            return {(char *) &addr.ipv6_addr.src_addr, 16};
+            return {(char *) &source->addr.ipv6_addr.src_addr, 16};
         }
     }
 
     unsigned int getSourcePort() {
 
         // UNSPEC family and protocol
-        if (family == 0) {
+        if (getFamily() == 0) {
             return {};
         }
 
-        if ((family & 0xf0) >> 4 == 1) {
+        if ((getFamily() & 0xf0) >> 4 == 1) {
             /* Family 1 is INET4 */
-            return addr.ipv4_addr.src_port;
+            return source->addr.ipv4_addr.src_port;
         } else {
             /* Family 2 is INET6 */
-            return addr.ipv6_addr.src_port;
+            return source->addr.ipv6_addr.src_port;
         }
     }
 
@@ -162,16 +170,14 @@ public:
         //printf("Transport: %d\n", (header.fam & 0x0f));
 
         /* Copy payload (only if not already done so before) */
-        if (!done) {
+        if (!source) {
+            source = std::make_unique<Source>();
+
             /* We have 0 family by default, and UNSPEC is 0 as well */
-            family = header.fam;
+            source->family = header.fam;
 
-            /* What a short address block lacks is zeros: "= {}" above zeroes only the first member of the union
-             * with clang (gcc zeroes all of it), and a socket's memory holds what a former one left there */
-            memset(&addr, 0, sizeof(addr));
-            memcpy(&addr, data.data() + 16, hostLength);
-
-            done = true;
+            /* What a short address block lacks is zeros. (Value initialization zeroes all of Source) */
+            memcpy(&source->addr, data.data() + 16, hostLength);
         }
 
         /* We consumed everything */
