@@ -704,9 +704,8 @@ public:
             user.httpRequest->setParameters(r->getParameters());
             user.httpRequest->setParameterOffsets(&parameterOffsets);
 
-            /* Middleware? Automatically respond to expectations (case-insensitive, RFC 9110 10.1.1) */
-            std::string_view expect = user.httpRequest->getHeader("expect");
-            if (isExpectContinue(expect)) {
+            /* Middleware? Automatically respond to expectations */
+            if (user.httpRequest->getHeader("expect").data() && user.httpRequest->expectsContinue()) {
                 user.httpResponse->writeContinue();
             }
 
