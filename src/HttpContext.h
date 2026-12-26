@@ -249,6 +249,8 @@ private:
 
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+                LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
+                loopData->responseOffset = loopData->corkOffset;
 
                 if (httpRequest->getCaseSensitiveMethod() == "HEAD") {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_WITHOUT_BODY;
@@ -423,10 +425,7 @@ private:
                     left = 0;
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) s)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                             * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) s)->close();
+                            ((HttpResponse<SSL> *) s)->closeAfterResponse();
                         }
                     }
                 }
@@ -500,12 +499,14 @@ private:
         /* Handle HTTP data streams */
         us_socket_context_on_data(SSL, getSocketContext(), [](us_socket_t *s, char *data, int length) {
 
-            /* Do not accept any data while in shutdown state */
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+
+            /* Do not accept any data while in shutdown state, and not without end, see closeAfterResponse() */
             if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
-                return s;
+                httpResponseData->received_bytes_per_timeout += (unsigned int) length;
+                return httpResponseData->received_bytes_per_timeout < HTTP_MAX_HELD_BYTES ? s : us_socket_close(SSL, s, 0, nullptr);
             }
 
-            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
             httpResponseData->bytesRead += (unsigned int) length;
 
             /* Does this belong to requests that have to wait? */
@@ -568,10 +569,7 @@ private:
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                     if (asyncSocket->getBufferedAmount() == 0) {
-                        asyncSocket->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                         * clients from keeping to send their huge data */
-                        asyncSocket->close();
+                        ((HttpResponse<SSL> *) s)->closeAfterResponse();
                     }
                 }
             }
