@@ -26,7 +26,14 @@
 
 #include "MoveOnlyFunction.h"
 
+#include <memory>
+
 namespace uWS {
+
+/* What a program keeps for a connection derives from this, see HttpResponse::getConnectionData */
+struct HttpConnectionData {
+    virtual ~HttpConnectionData() = default;
+};
 
 template <bool SSL>
 struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
@@ -112,6 +119,8 @@ private:
 
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
+
+    std::unique_ptr<HttpConnectionData> connectionData;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;

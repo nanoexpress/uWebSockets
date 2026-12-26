@@ -381,6 +381,12 @@ public:
     /* Immediately terminate this Http response */
     using Super::close;
 
+    /* What the program keeps for the connection, for all of its requests: empty until it puts something in. It is
+     * destructed when the connection closes, after the filter and the abort handler, and when it is upgraded */
+    std::unique_ptr<HttpConnectionData> &getConnectionData() {
+        return getHttpResponseData()->connectionData;
+    }
+
     /* See AsyncSocket */
     using Super::getRemoteAddress;
     using Super::getRemoteAddressAsText;
