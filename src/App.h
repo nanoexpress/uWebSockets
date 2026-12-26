@@ -299,8 +299,19 @@ public:
 
     /* Closes all sockets including listen sockets. */
     TemplatedApp &&close() {
+        /* Called from a handler, what its socket has corked is sent first */
+        LoopData *loopData = (LoopData *) us_loop_ext(us_socket_context_loop(SSL, (struct us_socket_context_t *) httpContext));
+        us_socket_t *corkedSocket = (us_socket_t *) loopData->corkedSocket;
+        if (corkedSocket && us_socket_context(SSL, corkedSocket) == (struct us_socket_context_t *) httpContext) {
+            ((HttpResponse<SSL> *) corkedSocket)->sendFinishedResponses();
+        }
         us_socket_context_close(SSL, (struct us_socket_context_t *) httpContext);
         for (void *webSocketContext : webSocketContexts) {
+            /* Closing the others may have run handlers, so look again */
+            corkedSocket = (us_socket_t *) loopData->corkedSocket;
+            if (corkedSocket && us_socket_context(SSL, corkedSocket) == (struct us_socket_context_t *) webSocketContext) {
+                ((AsyncSocket<SSL> *) corkedSocket)->uncork();
+            }
             us_socket_context_close(SSL, (struct us_socket_context_t *) webSocketContext);
         }
 

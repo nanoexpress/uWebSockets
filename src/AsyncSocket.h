@@ -139,6 +139,7 @@ protected:
 
         /* What if another socket is corked? */
         getLoopData()->corkedSocket = this;
+        getLoopData()->responseOffset = 0;
     }
 
     /* Returns whether we are corked or not */

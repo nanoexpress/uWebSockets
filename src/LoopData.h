@@ -98,6 +98,8 @@ public:
     /* Cork data */
     char *corkBuffer = new char[CORK_BUFFER_SIZE];
     unsigned int corkOffset = 0;
+    /* Where in it the response to the current request begins. What is in front are finished responses */
+    unsigned int responseOffset = 0;
     void *corkedSocket = nullptr;
 
     /* Per message deflate data */

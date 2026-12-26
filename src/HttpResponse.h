@@ -47,6 +47,7 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
@@ -97,6 +98,18 @@ private:
         Super::write("\r\n", 2);
         Super::write(data.data(), (int) data.length());
         return !Super::write("\r\n", 2).second;
+    }
+
+    /* Before the connection is closed: uncork, sending the responses that are finished but dropping one that is not */
+    void sendFinishedResponses() {
+        if (us_socket_is_closed(SSL, (us_socket_t *) this) || !Super::isCorked()) {
+            return;
+        }
+        LoopData *loopData = Super::getLoopData();
+        if (!hasResponded()) {
+            loopData->corkOffset = std::min(loopData->corkOffset, loopData->responseOffset);
+        }
+        Super::uncork();
     }
 
     /* Called only once per request */
@@ -378,8 +391,11 @@ public:
         }
     }
 
-    /* Immediately terminate this Http response */
-    using Super::close;
+    /* Immediately terminate this Http response. Finished responses still in the cork buffer are sent first */
+    us_socket_t *close() {
+        sendFinishedResponses();
+        return Super::close();
+    }
 
     /* See AsyncSocket */
     using Super::getRemoteAddress;

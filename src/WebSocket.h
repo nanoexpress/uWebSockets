@@ -72,6 +72,8 @@ public:
             return nullptr;
         }
 
+        /* Send what is corked: messages, the upgrade, and responses in front of it */
+        Super::uncork();
         return us_socket_close(SSL, (us_socket_t *) this, 0, nullptr);
     }
 

@@ -185,9 +185,13 @@ private:
                  * Important for denying async pipelining until, if ever, we want to suppot it.
                  * Otherwise requests can get mixed up on the same connection. We still support sync pipelining. */
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
-                    us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
+                    ((HttpResponse<SSL> *) s)->close();
                     return nullptr;
                 }
+
+                /* The responses in front of this one are finished */
+                LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
+                loopData->responseOffset = loopData->corkOffset;
 
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
@@ -210,7 +214,7 @@ private:
                 selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
                 if (!selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl())) {
                     /* We have to force close this socket as we have no handler for it */
-                    us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
+                    ((HttpResponse<SSL> *) s)->close();
                     return nullptr;
                 }
 
@@ -293,6 +297,8 @@ private:
 
             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
             if (returnedSocket == FULLPTR) {
+                /* The requests in front of the bad one have their responses in the cork buffer */
+                ((HttpResponse<SSL> *) s)->sendFinishedResponses();
                 /* For errors, we only deliver them "at most once". We don't care if they get halfways delivered or not. */
                 us_socket_write(SSL, s, httpErrorResponses[err].data(), (int) httpErrorResponses[err].length(), false);
                 us_socket_shutdown(SSL, s);
