@@ -13,6 +13,10 @@ default:
 	./ExtensionsNegotiator
 	$(CXX) -std=c++17 -fsanitize=address HttpParser.cpp -o HttpParser
 	./HttpParser
+	$(CXX) -std=c++17 -fsanitize=address -I../uSockets/src -fsigned-char Portability.cpp -o Portability
+	./Portability > Portability.txt
+	$(CXX) -std=c++17 -fsanitize=address -I../uSockets/src -funsigned-char Portability.cpp -o Portability
+	./Portability | diff Portability.txt -
 	$(MAKE) -C ../uSockets
 	$(CXX) -std=c++17 -fsanitize=address -flto=auto -I../src -I../uSockets/src HttpResponse.cpp ../uSockets/*.o -lz -pthread -o HttpResponse
 	./HttpResponse
