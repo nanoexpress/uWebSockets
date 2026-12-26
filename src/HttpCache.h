@@ -93,7 +93,7 @@ public:
     /* First body is the complete one, second is the being-updated one */
     std::pair<std::string, std::string> buffer;
     std::pair<std::vector<std::string>, std::vector<std::string>> headers;
-    std::string status;
+    std::pair<std::string, std::string> status;
     bool updatingCache = true; // irrelevant
     bool neverInitialized = true; // relevant
 
@@ -131,9 +131,10 @@ public:
         updatingCache = false;
         std::swap(buffer.first, buffer.second);
         std::swap(headers.first, headers.second);
+        std::swap(status.first, status.second);
         buffer.second.clear();
         headers.second.clear();
-        status.clear();
+        status.second.clear();
 
         // todo: for now we do not use the proper "now"
         time_t now = /*time_ms();*/static_cast<LoopData *>(us_loop_ext((us_loop_t *)uWS::Loop::get()))->cacheTimepoint;
@@ -146,8 +147,8 @@ public:
             * So cokring is fine, it will succeed (in doing nothing).
             * If the handler is not sync, then we must stand in some out-of-uWS handler, so corking will succeed even then */
             dependentRes->cork([dependentRes, this]() {
-                if (status.length()) {
-                    dependentRes->writeStatus(status);
+                if (status.first.length()) {
+                    dependentRes->writeStatus(status.first);
                 }
                 for (int i = 0; i < headers.first.size(); i += 2) {
                     dependentRes->writeHeader(headers.first[i], headers.first[i + 1]);
@@ -175,7 +176,7 @@ public:
     }
 
     void writeStatus(std::string_view status) {
-        cacheEntry->status = status;
+        cacheEntry->status.second = status;
     }
 
     void writeHeader(std::string_view key, std::string_view value) {
@@ -244,8 +245,8 @@ public:
                     return;
                 } else if (entry->created + upperExpiry > now) {
                     /* If the cache does exist, use it as long as it is within upperExpiry */
-                    if (entry->status.length()) {
-                        res->writeStatus(entry->status);
+                    if (entry->status.first.length()) {
+                        res->writeStatus(entry->status.first);
                     }
                     for (int i = 0; i < entry->headers.first.size(); i += 2) {
                         res->writeHeader(entry->headers.first[i], entry->headers.first[i + 1]);
