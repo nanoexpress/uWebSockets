@@ -62,6 +62,8 @@ private:
         std::string_view key, value;
     } headers[UWS_HTTP_MAX_HEADERS_COUNT];
     bool ancientHttp;
+    /* Whether any Connection header differs from the keep-alive most clients send */
+    bool otherConnection;
     unsigned int querySeparator;
     bool didYield;
     BloomFilter bf;
@@ -132,6 +134,33 @@ public:
             }
         }
         return std::string_view(nullptr, 0);
+    }
+
+    /* Whether the client closes the connection after this request: "close", in any case, is one of the comma separated
+     * options in one of the Connection headers (RFC 9112 9.6) */
+    bool isConnectionClose() {
+        if (!otherConnection) {
+            return false;
+        }
+        for (Header *h = headers; (++h)->key.length(); ) {
+            if (h->key != "connection") {
+                continue;
+            }
+            for (std::string_view options = h->value; options.length(); ) {
+                std::string_view option = options.substr(0, options.find(','));
+                options.remove_prefix(std::min(options.length(), option.length() + 1));
+                while (option.length() && (option.front() == ' ' || option.front() == '\t')) {
+                    option.remove_prefix(1);
+                }
+                while (option.length() && (option.back() == ' ' || option.back() == '\t')) {
+                    option.remove_suffix(1);
+                }
+                if (option.length() == 5 && (option[0] | 32) == 'c' && (option[1] | 32) == 'l' && (option[2] | 32) == 'o' && (option[3] | 32) == 's' && (option[4] | 32) == 'e') {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     std::string_view getUrl() {
@@ -526,6 +555,7 @@ private:
             req->ancientHttp = false;
 
             /* Add all headers to bloom filter */
+            req->otherConnection = false;
             req->bf.reset();
             for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
                 if (req->bf.mightHave(h->key)) [[unlikely]] {
@@ -535,6 +565,9 @@ private:
                     }
                 }
                 req->bf.add(h->key);
+                if (h->key == "connection") {
+                    req->otherConnection |= h->value != "keep-alive";
+                }
             }
             
             /* Break if no host header or empty string */
