@@ -87,6 +87,15 @@ private:
         return routed;
     }
 
+    /* Calls a handler of the socket that is not one of a request. Returns the socket, which an upgrade in there replaces:
+     * it is of another context then */
+    static us_socket_t *callHandler(us_socket_t *s, auto &&handler) {
+        HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
+        void *outer = std::exchange(httpContextData->calledSocket, s);
+        handler();
+        return (us_socket_t *) std::exchange(httpContextData->calledSocket, outer);
+    }
+
     /* Stop reading the socket while it holds more than the head of a request: TCP then holds the client back */
     static void throttleHeld(us_socket_t *s) {
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
@@ -141,8 +150,14 @@ private:
 
             /* Call filter */
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
+            us_socket_context_t *socketContext = getSocketContext(s);
             for (auto &f : httpContextData->filterHandlers) {
-                f((HttpResponse<SSL> *) s, 1);
+                s = callHandler(s, [&]() {
+                    f((HttpResponse<SSL> *) s, 1);
+                });
+                if (getSocketContext(s) != socketContext) {
+                    break;
+                }
             }
 
             return s;
@@ -529,7 +544,13 @@ private:
 
                 /* The developer returns whether or not write was successful, but nothing depends on it: after one that
                  * was not we are called again, and one that ended the response lets the next request go on */
-                httpResponseData->callOnWritable(httpResponseData->offset);
+                us_socket_context_t *socketContext = getSocketContext(s);
+                s = callHandler(s, [&]() {
+                    httpResponseData->callOnWritable(httpResponseData->offset);
+                });
+                if (getSocketContext(s) != socketContext) {
+                    return s;
+                }
 
                 /* We don't want to fall through since we don't want to mess with timeout. */
                 return handleHeld(s);
