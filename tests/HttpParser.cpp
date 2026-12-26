@@ -231,4 +231,25 @@ int main() {
             return 1;
         }
     }
+
+    /* Whitespace around a header value is trimmed, bytes from 0x80 up are part of it (char may be signed) */
+    {
+        std::string req = "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Name: \t \xc3\x89mile Jos\xc3\xa9 \t\r\n\r\n";
+        unsigned int length = (unsigned int) req.size();
+        req.append(32, 'E');
+
+        std::string value;
+        uWS::HttpParser highParser;
+        highParser.consumePostPadded(req.data(), length, (void *) 13, nullptr, [&value](void *s, uWS::HttpRequest *httpRequest) -> void * {
+            value = httpRequest->getHeader("x-name");
+            return s;
+        }, [](void *s, std::string_view, bool) -> void * {
+            return s;
+        });
+
+        if (value != "\xc3\x89mile Jos\xc3\xa9") {
+            std::cerr << "Header value with bytes from 0x80 up at its ends arrived as \"" << value << "\"" << std::endl;
+            return 1;
+        }
+    }
 }
