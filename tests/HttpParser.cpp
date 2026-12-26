@@ -1,8 +1,55 @@
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "../src/HttpParser.h"
+
+/* What a parser made of requests that came in the given reads */
+struct Parsed {
+    int requests = 0, ends = 0;
+    void *returned = nullptr;
+    unsigned int err = 0;
+    std::string last;
+
+    bool accepted() {
+        return returned == (void *) 13;
+    }
+};
+
+static Parsed parse(std::vector<std::string> reads) {
+    Parsed parsed;
+    uWS::HttpParser parser;
+    for (std::string &read : reads) {
+        unsigned int length = (unsigned int) read.size();
+        read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
+        std::tie(parsed.err, parsed.returned) = parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&parsed](void *s, uWS::HttpRequest *req) -> void * {
+            parsed.requests++;
+            parsed.last = req->getHeader("last");
+            return s;
+        }, [&parsed](void *s, std::string_view, uint64_t remaining) -> void * {
+            parsed.ends += !remaining;
+            return s;
+        });
+        if (!parsed.accepted()) {
+            break;
+        }
+    }
+    return parsed;
+}
+
+/* The request cut in two reads at the given byte */
+static std::vector<std::string> cut(const std::string &request, size_t at) {
+    return {request.substr(0, at), request.substr(at)};
+}
+
+static void require(bool ok, const std::string &what) {
+    if (!ok) {
+        std::cerr << "Failed: " << what << std::endl;
+        std::exit(1);
+    }
+}
 
 int main() {
     /* RFC 9112 3.2: the request target is visible ASCII, so raw UTF-8 and DEL get a 400.
@@ -231,4 +278,29 @@ int main() {
             return 1;
         }
     }
+
+    /* A head may have 16384 bytes and 1000 field lines; beyond, 431. In one read and in two */
+    auto sized = [](size_t total) {
+        std::string start = "GET / HTTP/1.1\r\nHost: a\r\nX: ";
+        return start + std::string(total - start.length() - 4, 'v') + "\r\n\r\n";
+    };
+    auto lines = [](int count) {
+        std::string request = "GET / HTTP/1.1\r\n";
+        for (int i = 2; i < count; i++) {
+            request += "x" + std::to_string(i) + ": " + std::to_string(i) + "\r\n";
+        }
+        return request + "Host: a\r\nlast: yes\r\n\r\n";
+    };
+    for (auto [request, accept] : {std::pair{sized(16384), true}, {sized(16385), false}, {lines(1000), true}, {lines(1001), false}}) {
+        for (size_t at : {request.length(), request.length() / 2}) {
+            Parsed parsed = parse(cut(request, at));
+            bool ok = accept ? parsed.accepted() && parsed.last == (request.find("last") != std::string::npos ? "yes" : "")
+                             : parsed.returned == uWS::FULLPTR && parsed.err == uWS::HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
+            require(ok, "a head of " + std::to_string(request.length()) + " bytes cut at " + std::to_string(at));
+        }
+    }
+    for (int count = 90; count < 110; count++) {
+        require(parse({lines(count)}).last == "yes", "the last of " + std::to_string(count) + " field lines");
+    }
+    require(!parse({"GET / HTTP/1.1\r\nHost: a\r\nX: y\r\nHost: a\r\n\r\n"}).accepted(), "a second Host");
 }
