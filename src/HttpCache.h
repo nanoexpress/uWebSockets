@@ -66,12 +66,14 @@ inline unsigned long time_ms() {
 }
 
 struct StringViewHash {
+    using is_transparent = void;
     size_t operator()(std::string_view sv) const {
         return std::hash<std::string_view>{}(sv);
     }
 };
 
 struct StringViewEqual {
+    using is_transparent = void;
     bool operator()(std::string_view sv1, std::string_view sv2) const {
         return sv1 == sv2;
     }
@@ -93,7 +95,7 @@ public:
     /* First body is the complete one, second is the being-updated one */
     std::pair<std::string, std::string> buffer;
     std::pair<std::vector<std::string>, std::vector<std::string>> headers;
-    std::string status;
+    std::pair<std::string, std::string> status;
     bool updatingCache = true; // irrelevant
     bool neverInitialized = true; // relevant
 
@@ -131,9 +133,10 @@ public:
         updatingCache = false;
         std::swap(buffer.first, buffer.second);
         std::swap(headers.first, headers.second);
+        std::swap(status.first, status.second);
         buffer.second.clear();
         headers.second.clear();
-        status.clear();
+        status.second.clear();
 
         // todo: for now we do not use the proper "now"
         time_t now = /*time_ms();*/static_cast<LoopData *>(us_loop_ext((us_loop_t *)uWS::Loop::get()))->cacheTimepoint;
@@ -146,8 +149,8 @@ public:
             * So cokring is fine, it will succeed (in doing nothing).
             * If the handler is not sync, then we must stand in some out-of-uWS handler, so corking will succeed even then */
             dependentRes->cork([dependentRes, this]() {
-                if (status.length()) {
-                    dependentRes->writeStatus(status);
+                if (status.first.length()) {
+                    dependentRes->writeStatus(status.first);
                 }
                 for (int i = 0; i < headers.first.size(); i += 2) {
                     dependentRes->writeHeader(headers.first[i], headers.first[i + 1]);
@@ -166,6 +169,7 @@ public:
      * but a cacheEntry can have many res and never any HttpCacheResponse */
     CacheEntry *cacheEntry;
 
+    /* Made by new for one run of the handler. end(), endWithoutBody() and close() finish it, and free it: JS has let go of it before */
     HttpCacheResponse(CacheEntry *cacheEntry) : cacheEntry(cacheEntry) {
 
     }
@@ -175,7 +179,7 @@ public:
     }
 
     void writeStatus(std::string_view status) {
-        cacheEntry->status = status;
+        cacheEntry->status.second = status;
     }
 
     void writeHeader(std::string_view key, std::string_view value) {
@@ -188,6 +192,7 @@ public:
         cacheEntry->append(data);
         cacheEntry->markUpdated(); //will queue sending to postItertaion
         std::ignore = closeConnection;
+        delete this;
     }
 
     void endWithoutBody(bool closeConnection = false) {
@@ -195,6 +200,7 @@ public:
         cacheEntry->buffer.second.clear();
         cacheEntry->markUpdated(); //will queue sending to postItertaion
         std::ignore = closeConnection;
+        delete this;
     }
 
     void close() {
@@ -202,6 +208,7 @@ public:
         cacheEntry->buffer.second.clear();
         cacheEntry->append(httpErrorResponses[HTTP_ERROR_502_BAD_GATEWAY]);
         cacheEntry->markUpdated();
+        delete this;
     }
 
     /* We need to decorate the */
@@ -216,7 +223,8 @@ public:
     }
 };
 
-typedef std::unordered_map<std::string_view, CacheEntry *, 
+/* The key is a copy: the URL of a request lies in the receive buffer, or in one that is freed after it */
+typedef std::unordered_map<std::string, CacheEntry *, 
                        StringViewHash, 
                        StringViewEqual> CacheType;
 
@@ -244,8 +252,8 @@ public:
                     return;
                 } else if (entry->created + upperExpiry > now) {
                     /* If the cache does exist, use it as long as it is within upperExpiry */
-                    if (entry->status.length()) {
-                        res->writeStatus(entry->status);
+                    if (entry->status.first.length()) {
+                        res->writeStatus(entry->status.first);
                     }
                     for (int i = 0; i < entry->headers.first.size(); i += 2) {
                         res->writeHeader(entry->headers.first[i], entry->headers.first[i + 1]);
@@ -277,7 +285,7 @@ public:
 
             /* The cache either does not exist or upperExpiry has passed, all sockets must wait. */
             CacheEntry *cacheEntry = new CacheEntry();
-            cache[cache_key] = cacheEntry;
+            cache[std::string(cache_key)] = cacheEntry;
 
             HttpCacheResponse *cachingRes = new HttpCacheResponse(cacheEntry);
 
