@@ -20,6 +20,7 @@
 #ifndef UWS_QUERYPARSER_H
 #define UWS_QUERYPARSER_H
 
+#include <string>
 #include <string_view>
 
 namespace uWS {
@@ -28,8 +29,9 @@ namespace uWS {
      * told apart from an empty value (?debug=) by comparing data() == UWS_VALUELESS_QUERY */
     inline constexpr char UWS_VALUELESS_QUERY[] = "";
 
-    /* Takes raw query including initial '?' sign. Will inplace decode, so input will mutate */
-    static inline std::string_view getDecodedQueryValue(std::string_view key, std::string_view rawQuery) {
+    /* Takes raw query including initial '?' sign. Will inplace decode, so input will mutate,
+     * unless given a string to hold a copy of the value, which is decoded instead */
+    static inline std::string_view getDecodedQueryValue(std::string_view key, std::string_view rawQuery, std::string *copy = nullptr) {
 
         /* Can't have a value without a key */
         if (!key.length()) {
@@ -59,6 +61,11 @@ namespace uWS {
 
                     /* String comparison */
                     if (key == statementKey) {
+
+                        if (copy) {
+                            copy->assign(statementValue);
+                            statementValue = *copy;
+                        }
 
                         /* Decode value inplace, put null at end if before length of original */
                         char *in = (char *) statementValue.data();

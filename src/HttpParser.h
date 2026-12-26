@@ -166,12 +166,13 @@ public:
         }
     }
 
-    /* Finds and decodes the URI component. */
-    std::string_view getQuery(std::string_view key) {
+    /* Finds and decodes the URI component. Decodes in place, which changes what is read of the query and of the
+     * full URL later on, unless given a string to hold the decoded value. */
+    std::string_view getQuery(std::string_view key, std::string *copy = nullptr) {
         /* Raw querystring including initial '?' sign */
         std::string_view queryString = std::string_view(headers->value.data() + querySeparator, headers->value.length() - querySeparator);
 
-        return getDecodedQueryValue(key, queryString);
+        return getDecodedQueryValue(key, queryString, copy);
     }
 
     void setParameters(std::pair<int, std::string_view *> parameters) {

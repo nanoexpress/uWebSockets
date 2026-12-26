@@ -63,5 +63,18 @@ int main() {
         assert(uWS::getDecodedQueryValue("flag", (char *) buf.data()).data() == uWS::UWS_VALUELESS_QUERY);
     }
 
+    {
+        /* Decoded into a copy, the query stays as it came: read twice, a value is the same */
+        std::string buf = "?a=100%2525+x&b=2";
+        std::string copy;
+        for (int i = 0; i < 2; i++) {
+            assert(uWS::getDecodedQueryValue("a", buf, &copy) == "100%25 x");
+            assert(uWS::getDecodedQueryValue("b", buf, &copy) == "2");
+            assert(buf == "?a=100%2525+x&b=2");
+        }
+        assert(uWS::getDecodedQueryValue("c", buf, &copy).data() == nullptr);
+        assert(uWS::getDecodedQueryValue("a", buf) == "100%25 x");
+    }
+
     return 0;
 }
