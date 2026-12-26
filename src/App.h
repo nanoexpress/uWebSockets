@@ -335,6 +335,11 @@ public:
         }
         us_socket_context_close(SSL, (struct us_socket_context_t *) httpContext);
         for (void *webSocketContext : webSocketContexts) {
+            /* In a handler of a WebSocket: what is corked is sent, as WebSocket::close() does */
+            corked = (us_socket_t *) loopData->corkedSocket;
+            if (corked && us_socket_context(SSL, corked) == (struct us_socket_context_t *) webSocketContext) {
+                ((AsyncSocket<SSL> *) corked)->uncork();
+            }
             us_socket_context_close(SSL, (struct us_socket_context_t *) webSocketContext);
         }
 
