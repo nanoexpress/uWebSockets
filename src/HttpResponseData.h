@@ -150,6 +150,9 @@ private:
     /* See HttpResponse::setStall */
     unsigned int stall = 0;
 
+    /* What was buffered without a send() since the last one. See HttpResponse::canBufferUntried */
+    unsigned short untriedLength = 0;
+
     /* What came in behind a request that is not done, if anything did */
     std::unique_ptr<BackPressure> held;
 
