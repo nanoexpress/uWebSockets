@@ -304,8 +304,8 @@ private:
     static inline char *consumeRequestLine(char *data, char *end, HttpRequest::Header &header) {
         /* Scan until single SP, assume next is / (origin request), or * for OPTIONS (asterisk form) */
         char *start = data;
-        /* This catches the post padded CR and fails */
-        while (data[0] > 32) data++;
+        /* This catches the post padded CR and fails. A byte above 127 ends the method, whether or not char is signed */
+        while ((signed char) data[0] > 32) data++;
         if (&data[1] == end) [[unlikely]] {
             return nullptr;
         }

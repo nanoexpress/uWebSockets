@@ -7,8 +7,9 @@
 int main() {
     /* RFC 9112 3.2: the request target is visible ASCII, so raw UTF-8 and DEL get a 400.
      * The long one puts the UTF-8 in a word with no space, where only the word scan can see it */
-    for (const char *target : {"/caf\xc3\xa9", "/caf\xc3\xa9/long/enough/to/fill/a/word", "/\xc0\xaf", "/a\x7f"}) {
-        std::string req = std::string("GET ") + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    for (const char *target : {"/caf\xc3\xa9", "/caf\xc3\xa9/long/enough/to/fill/a/word", "/\xc0\xaf", "/a\x7f", "\xc3\x89 /"}) {
+        /* The last one makes the method "G\xc3\x89", refused also where char is unsigned (Linux on arm64) */
+        std::string req = std::string(target[0] == '/' ? "GET " : "G") + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
         unsigned int length = (unsigned int) req.size();
         req.append(32, 'E');
 

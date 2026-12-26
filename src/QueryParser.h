@@ -75,14 +75,14 @@ namespace uWS {
                                         return {};
                                     }
 
-                                    /* Two bytes hex */
-                                    int hex1 = in[i + 1] - '0';
+                                    /* Two bytes hex. What is not hex gives the same whether or not char is signed */
+                                    int hex1 = (signed char) in[i + 1] - '0';
                                     if (hex1 > 9) {
                                         hex1 &= 223;
                                         hex1 -= 7;
                                     }
 
-                                    int hex2 = in[i + 2] - '0';
+                                    int hex2 = (signed char) in[i + 2] - '0';
                                     if (hex2 > 9) {
                                         hex2 &= 223;
                                         hex2 -= 7;
