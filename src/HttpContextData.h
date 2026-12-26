@@ -48,7 +48,8 @@ private:
     /* This is the default router for default SNI or non-SSL */
     HttpRouter<RouterData> router;
     void *upgradedWebSocket = nullptr;
-    bool isParsingHttp = false;
+    /* The socket whose requests are being parsed and handled */
+    void *parsedSocket = nullptr;
 
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;

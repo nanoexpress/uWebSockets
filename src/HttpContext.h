@@ -48,6 +48,9 @@ private:
     /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
     static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
 
+    /* Maximum of a request body we drop behind a response that closes the connection, see HttpResponse::closeAfterResponse */
+    static const unsigned int HTTP_MAX_DROPPED_BYTES = 8 * 1024 * 1024;
+
     us_loop_t *getLoop() {
         return us_socket_context_loop(SSL, getSocketContext());
     }
@@ -149,19 +152,19 @@ private:
             // ~180k - 190k req/sec is with varying routing
 
             HttpContextData<SSL> *httpContextData = getSocketContextDataS(s);
-
-            /* Do not accept any data while in shutdown state */
-            if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
-                return s;
-            }
-
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
+
+            /* Do not accept any data while in shutdown state, and do not drop it forever */
+            if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
+                httpResponseData->received_bytes_per_timeout += (unsigned int) length;
+                return httpResponseData->received_bytes_per_timeout < HTTP_MAX_DROPPED_BYTES ? s : us_socket_close(SSL, s, 0, nullptr);
+            }
 
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
 
             /* Mark that we are inside the parser now */
-            httpContextData->isParsingHttp = true;
+            httpContextData->parsedSocket = s;
 
             // clients need to know the cursor after http parse, not servers!
             // how far did we read then? we need to know to continue with websocket parsing data? or?
@@ -289,7 +292,7 @@ private:
             });
 
             /* Mark that we are no longer parsing Http */
-            httpContextData->isParsingHttp = false;
+            httpContextData->parsedSocket = nullptr;
 
             /* If we got fullptr that means the parser wants us to close the socket from error (same as calling the errorHandler) */
             if (returnedSocket == FULLPTR) {
@@ -316,10 +319,7 @@ private:
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) s)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) s)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                             * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) s)->close();
+                            ((HttpResponse<SSL> *) s)->closeAfterResponse();
                         }
                     }
                 }
@@ -391,10 +391,8 @@ private:
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                     if (asyncSocket->getBufferedAmount() == 0) {
-                        asyncSocket->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                         * clients from keeping to send their huge data */
-                        asyncSocket->close();
+                        ((HttpResponse<SSL> *) s)->closeAfterResponse();
+                        return s;
                     }
                 }
             }

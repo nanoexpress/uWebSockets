@@ -47,6 +47,7 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
@@ -97,6 +98,27 @@ private:
         Super::write("\r\n", 2);
         Super::write(data.data(), (int) data.length());
         return !Super::write("\r\n", 2).second;
+    }
+
+    /* Closes the connection once the response is sent. Closing it while the client still sends the body of its request has
+     * the kernel reset it, and the client then loses what it has not read yet of the response. In that case only send FIN,
+     * and drop what comes until the client closes, HTTP_MAX_DROPPED_BYTES came or the timeout is over (RFC 9112 9.6) */
+    void closeAfterResponse() {
+        HttpContextData<SSL> *httpContextData = ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
+        if (httpContextData->parsedSocket == this) {
+            /* In a handler, whether there is a body is not known yet. We are called again behind the parser */
+            return;
+        }
+
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        Super::shutdown();
+        if (httpResponseData->isStreamingBody()) {
+            httpResponseData->received_bytes_per_timeout = 0;
+            Super::timeout(HTTP_TIMEOUT_S);
+        } else {
+            /* We need to force close after sending FIN since we want to hinder clients from keeping to send their huge data */
+            Super::close();
+        }
     }
 
     /* Called only once per request */
@@ -161,10 +183,7 @@ private:
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) this)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) this)->close();
+                            closeAfterResponse();
                             return true;
                         }
                     }
@@ -230,10 +249,7 @@ private:
                     if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                         if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                             if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                                ((AsyncSocket<SSL> *) this)->shutdown();
-                                /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                                ((AsyncSocket<SSL> *) this)->close();
+                                closeAfterResponse();
                             }
                         }
                     }
@@ -356,9 +372,9 @@ public:
         /* Initialize websocket with any moved backpressure intact */
         webSocket->init(perMessageDeflate, compressOptions, std::move(backpressure));
 
-        /* We should only mark this if inside the parser; if upgrading "async" we cannot set this */
+        /* We should only mark this if this socket is inside the parser; if upgrading "async" we cannot set this */
         HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();
-        if (httpContextData->isParsingHttp) {
+        if (httpContextData->parsedSocket == this) {
             /* We need to tell the Http parser that we changed socket */
             httpContextData->upgradedWebSocket = webSocket;
         }
@@ -574,10 +590,7 @@ public:
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                     if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                        ((AsyncSocket<SSL> *) this)->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                        * clients from keeping to send their huge data */
-                        ((AsyncSocket<SSL> *) this)->close();
+                        closeAfterResponse();
                     }
                 }
             }
