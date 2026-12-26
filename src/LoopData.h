@@ -99,6 +99,8 @@ public:
     /* Cork data */
     char *corkBuffer = new char[CORK_BUFFER_SIZE];
     unsigned int corkOffset = 0;
+    /* Where in it the response to the request that is handled begins, see HttpResponse::closeConnectionWithoutResponse */
+    unsigned int responseOffset = 0;
     void *corkedSocket = nullptr;
     /* The HTTP socket whose handler is corked again, behind a response of the same read that did not fit the buffer.
      * Without that its writes would have left as they were made: who closes it sends them first */
