@@ -768,8 +768,27 @@ public:
         return true;
     }
 
-    /* Immediately terminate this Http response */
-    using Super::close;
+    /* Before this connection is closed: sends the complete answers that wait in the cork buffer, if it is the one that is
+     * corked. One that has only begun is dropped */
+    void sendAnswers() {
+        if (!Super::isCorked()) {
+            return;
+        }
+        LoopData *loopData = Super::getLoopData();
+        /* Corked again behind a full buffer it is sent as far as it is */
+        if (!hasResponded() && !loopData->corkedAgain) {
+            /* Outside of a read there are no answers in front of it */
+            unsigned int complete = getContextData()->parsedSocket == this ? loopData->responseOffset : 0;
+            loopData->corkOffset = std::min(loopData->corkOffset, complete);
+        }
+        Super::uncork();
+    }
+
+    /* Immediately terminate this Http response. Those in front of it on its connection are sent */
+    us_socket_t *close() {
+        sendAnswers();
+        return Super::close();
+    }
 
     /* What the program keeps for the connection, for all of its requests: empty until it puts something in. It is destructed
      * when the connection closes, behind the filter and the abort handler, and when the connection is upgraded */
@@ -1215,7 +1234,14 @@ public:
              * handler even when the poll realloc kept our address (see below). */
             struct us_socket_context_t *preCorkContext = us_socket_context(SSL, (struct us_socket_t *) this);
             Super::cork();
-            handler();
+            try {
+                handler();
+            } catch (...) {
+                if (loopData->corkedSocket) {
+                    static_cast<Super *>(loopData->corkedSocket)->uncork();
+                }
+                throw;
+            }
 
             /* The only way we could possibly have changed the corked socket during handler call, would be if 
              * the HTTP socket was upgraded to WebSocket and caused a realloc. Because of this we cannot use "this"
