@@ -22,6 +22,11 @@
 
 #include "AsyncSocket.h"
 #include "HttpResponseData.h"
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
 #include "HttpContext.h"
 #include "HttpContextData.h"
 #include "Utilities.h"
@@ -281,6 +286,22 @@ private:
         Super::shutdown();
         /* We need to force close after sending FIN since we want to hinder clients from keeping to send their huge data */
         Super::close();
+    }
+
+    /* Whether a client that let its time go by without room for more has taken something all the same. On Linux a socket is
+     * writable again only when a third of its buffer is free, which can be megabytes: a slow client takes longer than the
+     * timeout for them. The kernel sends as the client takes; what it sends again to one that is gone does not count */
+    bool isTaking() {
+#ifdef __linux__
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        unsigned int seconds = httpResponseData->state & HttpResponseData<SSL>::HTTP_OWN_STALL ? httpResponseData->stall : getTimeouts().stall;
+        struct tcp_info info;
+        socklen_t length = sizeof(info);
+        return Super::isWaitingToWrite() && !getsockopt(us_poll_fd((us_poll_t *) this), IPPROTO_TCP, TCP_INFO, &info, &length) &&
+            !info.tcpi_retransmits && info.tcpi_last_data_sent < seconds * 1000;
+#else
+        return false;
+#endif
     }
 
     /* Called once a request is all there: the client has no timeout, unless it has to take the response or, after that, to
