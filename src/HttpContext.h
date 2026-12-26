@@ -189,6 +189,11 @@ private:
                     return nullptr;
                 }
 
+                /* A response in front did not fit the cork buffer and was sent, which uncorked us. Cork the next ones again */
+                if (((AsyncSocket<SSL> *) s)->canCork()) {
+                    ((AsyncSocket<SSL> *) s)->cork();
+                }
+
                 /* The responses in front of this one are finished */
                 LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
                 loopData->responseOffset = loopData->corkOffset;
