@@ -231,4 +231,38 @@ int main() {
             return 1;
         }
     }
+
+    /* getBody() has the body if all of it came in with the head, and says so if not. The parser goes on as without it */
+    struct BodyCase { std::vector<std::string> parts; std::vector<std::string> bodies; std::string data; } bodyCases[] = {
+        {{"GET / HTTP/1.1\r\nHost: a\r\n\r\n"}, {""}, ""},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"}, {""}, ""},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhelloPOST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nyou"}, {"hello", "you"}, "helloyou"},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhell", "o"}, {"none"}, "hello"},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", "hello"}, {"none"}, "hello"},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Le", "ngth: 5\r\n\r\nhello"}, {"hello"}, "hello"},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"}, {"none"}, "hello"},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5x\r\n\r\nhello"}, {"none"}, ""},
+        {{"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 4\r\n\r\nhello"}, {"none"}, ""}
+    };
+    for (BodyCase &bodyCase : bodyCases) {
+        std::vector<std::string> bodies;
+        std::string received;
+        void *bodyUser = (void *) 13;
+        uWS::HttpParser bodyParser;
+        for (std::string &part : bodyCase.parts) {
+            unsigned int length = (unsigned int) part.size();
+            part.append(32, 'E');
+            bodyParser.consumePostPadded(part.data(), length, bodyUser, nullptr, [&bodies](void *s, uWS::HttpRequest *httpRequest) -> void * {
+                bodies.emplace_back(httpRequest->getBody().value_or("none"));
+                return s;
+            }, [&received](void *s, std::string_view chunk, uint64_t) -> void * {
+                received += chunk;
+                return s;
+            });
+        }
+        if (bodies != bodyCase.bodies || received != bodyCase.data) {
+            std::cerr << "getBody() of: " << bodyCase.parts[0].substr(0, bodyCase.parts[0].size() - 32) << std::endl;
+            return 1;
+        }
+    }
 }
