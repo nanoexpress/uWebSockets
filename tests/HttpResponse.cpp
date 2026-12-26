@@ -1,6 +1,7 @@
 #include "../src/App.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -260,11 +261,28 @@ static void expectChunked(int port, const char *path, std::string_view expectedB
     std::cout << "OK " << path << std::endl;
 }
 
+/* An open file with this content, which has no name any more */
+static int makeFile(const std::string &content) {
+    int fd = ::open("HttpResponse.tmp", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0 || ::unlink("HttpResponse.tmp") != 0 || ::write(fd, content.data(), content.size()) != (ssize_t) content.size()) {
+        std::cerr << "no file: " << std::strerror(errno) << std::endl;
+        std::abort();
+    }
+    return fd;
+}
+
 int main() {
     uWS::App app;
     uWS::Loop *loop = uWS::Loop::get();
     int port = 0;
     std::atomic<bool> backpressureWritten{false};
+    std::string content(8000000, '0');
+    for (size_t i = 0; i < content.size(); i++) {
+        content[i] = (char) ('0' + i * i % 101 % 10);
+    }
+    int file = makeFile(content);
+    std::atomic<bool> fileWritten{false};
+    std::atomic<int> filesSent{0}, filesCut{0};
     constexpr int chunkSize = 64 * 1024;
     constexpr int maxFillChunks = 512;
 
@@ -355,6 +373,16 @@ int main() {
             res->end();
         });
         backpressureWritten.store(true);
+    }).get("/file", [&](auto *res, auto *req) {
+        /* The file from its second byte on, as many as the query says */
+        if (!res->canSendFile()) {
+            std::cerr << "cannot send a file" << std::endl;
+            std::abort();
+        }
+        res->sendFile(::dup(file), 1, std::stoul(std::string(req->getQuery())), [&](bool sent) {
+            (sent ? filesSent : filesCut)++;
+        });
+        fileWritten.store(true);
     }).listen(0, [&](us_listen_socket_t *listenSocket) {
         if (!listenSocket) {
             std::cerr << "Failed to listen" << std::endl;
@@ -368,7 +396,7 @@ int main() {
         return 1;
     }
 
-    std::thread client([loop, &app, port, &backpressureWritten]() {
+    std::thread client([loop, &app, port, &backpressureWritten, &content, &fileWritten, &filesSent, &filesCut]() {
         expectChunked(port, "/write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-write-end", "3\r\nfoo\r\n0\r\n\r\n");
         expectChunked(port, "/begin-end", "0\r\n\r\n");
@@ -409,6 +437,16 @@ int main() {
             }
         }
         std::cout << "OK /backpressure (" << decoded.size() << " decoded bytes)" << std::endl;
+
+        /* When the file is shorter than its head said, the connection closes */
+        std::string_view expected = std::string_view(content).substr(1);
+        if (bodyOf(request(port, "/file?3")) != expected.substr(0, 3)
+            || bodyOf(requestAfterBackpressure(port, "/file?7999999", fileWritten)) != expected
+            || bodyOf(request(port, "/file?8000000")) != expected || filesSent != 2 || filesCut != 1) {
+            std::cerr << "/file: " << filesSent << " sent and " << filesCut << " cut short" << std::endl;
+            std::abort();
+        }
+        std::cout << "OK /file" << std::endl;
 
         loop->defer([&app]() {
             app.close();

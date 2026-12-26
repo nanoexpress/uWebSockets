@@ -22,9 +22,12 @@
 
 #include "HttpParser.h"
 #include "AsyncSocketData.h"
+#include "FileTransfer.h"
 #include "ProxyParser.h"
 
 #include "MoveOnlyFunction.h"
+
+#include <memory>
 
 namespace uWS {
 
@@ -112,6 +115,9 @@ private:
 
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
+
+    /* The file that is the body of the response, while it is sent */
+    std::unique_ptr<FileTransfer> file;
 
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;

@@ -47,6 +47,8 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    /* Goes on with a file when the socket is writable */
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
@@ -244,6 +246,69 @@ private:
         }
     }
 
+    /* Have the socket take more of the file. Called by sendFile and then whenever the socket is writable */
+    void sendMoreOfFile() {
+#ifdef UWS_HAS_SENDFILE
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        FileTransfer *file = httpResponseData->file.get();
+
+        /* What is buffered goes ahead of the file. When the socket has no room for it, the write polls for writable */
+        if (!Super::write(nullptr, 0, true).second) {
+            ptrdiff_t sent = 0;
+            if (file->left) {
+                if constexpr (SSL) {
+                    char bytes[FileTransfer::MAX_AT_ONCE_TLS];
+                    sent = file->read(bytes, sizeof(bytes));
+                    if (sent > 0) {
+                        Super::write(bytes, (int) sent);
+                    }
+                } else {
+                    sent = file->send((int) (intptr_t) Super::getNativeHandle());
+                }
+            }
+            if (sent > 0) {
+                httpResponseData->offset += (uintmax_t) sent;
+            }
+
+            if (!file->left && !Super::getBufferedAmount()) {
+                std::unique_ptr<FileTransfer> finished = std::move(httpResponseData->file);
+                /* Marks the response done, and closes the connection if it is to be closed */
+                Super::timeout(HTTP_TIMEOUT_S);
+                internalEnd({nullptr, 0}, 0, true);
+                endFile(std::move(finished), true);
+                return;
+            }
+
+            /* The file was cut short or cannot be read, so that the length announced cannot be met, or the client left */
+            if (file->left && (!sent || (sent < 0 && errno != EAGAIN && errno != EINTR))) {
+                Super::close();
+                return;
+            }
+
+            pollForWritable();
+        }
+
+        /* HttpContext goes on from there */
+        file->stalledTicks = 0;
+        Super::timeout(LIBUS_TIMEOUT_GRANULARITY);
+#endif
+    }
+
+    /* uSockets goes on polling for writable only after a write that failed, and knows nothing of sendfile. This write
+     * always fails, and sends nothing: it has no source. It goes past TLS, to the socket itself */
+    void pollForWritable() {
+        us_socket_write(0, (us_socket_t *) this, nullptr, 1, 0);
+    }
+
+    /* The descriptor is closed by the time onEnd is called */
+    static void endFile(std::unique_ptr<FileTransfer> file, bool sent) {
+        MoveOnlyFunction<void(bool)> onEnd = std::move(file->onEnd);
+        file.reset();
+        if (onEnd) {
+            onEnd(sent);
+        }
+    }
+
 public:
     /* If we have proxy support; returns the proxed source address as reported by the proxy. */
 #ifdef UWS_WITH_PROXY
@@ -396,6 +461,9 @@ public:
 
     HttpResponse *resume() {
         Super::resume();
+        if (getHttpResponseData()->file) {
+            pollForWritable();
+        }
         Super::timeout(HTTP_TIMEOUT_S);
         return this;
     }
@@ -477,6 +545,43 @@ public:
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, true, closeConnection);
         return {ok, hasResponded()};
+    }
+
+    /* Whether sendFile can end this response: on Linux and macOS, until a body has begun */
+    bool canSendFile() {
+#ifdef UWS_HAS_SENDFILE
+        return !(getHttpResponseData()->state & (HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED));
+#else
+        return false;
+#endif
+    }
+
+    /* End the response with length bytes of an open file, from offset on, which the kernel sends without them passing
+     * through this process (with TLS they are read and encrypted here). Only if canSendFile says so. Takes the
+     * descriptor over, and calls onEnd once, which may be before this returns: with true when the kernel has all of it,
+     * or with false when the connection closed before, as it does when the file turns out to be shorter. Until then the
+     * response is pending and nothing else may be written. onAborted is not needed. For HEAD use endWithoutBody.
+     * Reading the file blocks the event loop while it is not in the page cache */
+    void sendFile(int fd, uintmax_t offset, uintmax_t length, MoveOnlyFunction<void(bool)> &&onEnd = nullptr) {
+        getHttpResponseData()->file = std::make_unique<FileTransfer>(fd, offset, length, std::move(onEnd));
+
+        cork([this, length]() {
+            writeStatus(HTTP_200_OK);
+            writeMark();
+            Super::write("Content-Length: ", 16);
+            writeUnsigned64(length);
+            Super::write("\r\n\r\n", 4);
+            getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_END_CALLED;
+
+            /* Send the head now, in one packet with the beginning of the file */
+            if (Super::isCorked()) {
+                LoopData *loopData = Super::getLoopData();
+                Super::uncorkWithoutSending();
+                Super::write(loopData->corkBuffer, (int) loopData->corkOffset, false, 1);
+                loopData->corkOffset = 0;
+            }
+            sendMoreOfFile();
+        });
     }
 
     /* Write parts of the response in chunking fashion. Starts timeout if failed. */
