@@ -107,6 +107,8 @@ private:
     /* Where the empty key goes at the latest */
     Header *lastHeader = usualHeaders + USUAL_HEADERS_COUNT + 1;
     bool ancientHttp;
+    /* Whether a Connection field has anything but the keep-alive that most clients send with each request */
+    bool hasOtherConnection;
     std::string_view path;
     /* The path of a tunnel, told from that of http://host by where it is */
     static constexpr char TUNNEL_PATH[] = "/";
@@ -227,6 +229,24 @@ public:
             }
         }
         return false;
+    }
+
+    /* Whether one of the Connection fields, each a list, has this option. Give it in lower case */
+    bool hasConnectionOption(std::string_view option) {
+        if (!bf.mightHave("connection")) {
+            return false;
+        }
+        for (Header *h = headers; (++h)->key.length(); ) {
+            if (h->key == "connection" && hasToken(h->value, option)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* Whether the client closes the connection after this request (RFC 9112 9.6) */
+    bool isLast() {
+        return hasOtherConnection && hasConnectionOption("close");
     }
 
     /* Whether the client asks for another protocol on this connection (RFC 9110 7.8) */
@@ -996,9 +1016,10 @@ private:
             /* Store HTTP version (ancient 1.0 or 1.1), the last character of " HTTP/1.1" behind the target */
             req->ancientHttp = req->headers->value.data()[req->headers->value.length() + 8] == '0';
 
-            /* Fill the filter of getHeader, and pick up the three headers the parser itself needs on
+            /* Fill the filter of getHeader, and pick up the headers the parser itself needs on
              * the way (the first of each name, which is what getHeader would return) */
             HeaderLookupFilter lookupFilter;
+            bool hasOtherConnection = false;
             std::string_view hostString(nullptr, 0), transferEncodingString(nullptr, 0), contentLengthString(nullptr, 0);
             for (HttpRequest::Header *h = req->headers; (++h)->key.length(); ) {
                 lookupFilter.add(h->key);
@@ -1010,6 +1031,11 @@ private:
                             return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                         }
                         hostString = h->value;
+                    }
+                    break;
+                case 10:
+                    if (!memcmp(h->key.data(), "connection", 10)) {
+                        hasOtherConnection |= h->value != "keep-alive";
                     }
                     break;
                 case 14:
@@ -1033,6 +1059,7 @@ private:
                 }
             }
             req->bf = lookupFilter;
+            req->hasOtherConnection = hasOtherConnection;
 
             /* Break if no host header, which HTTP 1.0 may come without. An empty one is valid (RFC 9112 3.2) */
             if (!hostString.data() && !req->ancientHttp) {
