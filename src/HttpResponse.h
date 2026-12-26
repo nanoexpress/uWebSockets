@@ -131,6 +131,11 @@ private:
         }
     }
 
+    /* 1xx, 204 and 304 */
+    static bool isBodilessStatus(std::string_view status) {
+        return status.length() > 2 && (status[0] == '1' || ((status[0] == '2' || status[0] == '3') && status[1] == '0' && status[2] == '4'));
+    }
+
     /* Whether what is written of the body goes as it is */
     bool isWithoutChunks() {
         int state = getHttpResponseData()->state;
@@ -167,6 +172,41 @@ private:
         endWithoutBody(isLengthKnown ? std::optional<size_t>(length) : std::nullopt, closeConnection);
     }
 
+    /* So much goes behind what waits for the kernel between two tries to send: many small messages, and no part of a large
+     * body, which many slow clients at once would each have in memory until the kernel takes it */
+    static const size_t MAX_UNTRIED = 4 * 1024;
+
+    /* Whether length bytes go behind what waits for the kernel without a send(), which would be in vain: a client that
+     * is slow gets its messages so. But when that comes to more than MAX_UNTRIED it is tried, and counts anew */
+    bool canBufferUntried(size_t length) {
+        if (!Super::isBufferingUntilWritable()) {
+            return false;
+        }
+        unsigned short &untriedLength = getHttpResponseData()->untriedLength;
+        bool canBuffer = length <= MAX_UNTRIED - untriedLength;
+        untriedLength = canBuffer ? (unsigned short) (untriedLength + length) : 0;
+        return canBuffer;
+    }
+
+    /* A write that did not fit the cork buffer has sent it: the next ones of this response are to go as one again. A close
+     * holds none of them back: without the cork they would have been sent */
+    void corkAgain() {
+        if (Super::canCork()) {
+            Super::cork();
+            LoopData *loopData = Super::getLoopData();
+            loopData->corkedAgain = this;
+            loopData->isCorkedAgainSSL = SSL;
+            loopData->responseOffset = LoopData::CORK_BUFFER_SIZE;
+        }
+    }
+
+    /* A response in several writes ends: when corkAgain() was called for it, let other sockets cork */
+    void uncorkLarge() {
+        if (Super::isCorkedForLarge()) {
+            Super::uncork();
+        }
+    }
+
     /* Emit one complete chunk: chunk-size CRLF chunk-data CRLF.
      * Super::write reports failed=true for backpressure even when all bytes
      * were queued, so the trailer must still be written. */
@@ -186,9 +226,34 @@ private:
             return true;
         }
 
+        bool wasCorked = Super::isCorked();
+        /* A long one goes from where it is, in one call with what is corked, its size and its end */
+        if constexpr (!SSL) {
+            buf[hexLength] = '\r';
+            buf[hexLength + 1] = '\n';
+            if (Super::canWriteThrough(hexLength + 2)) {
+                bool sent = Super::writeThrough({buf, hexLength + 2}, data, "\r\n");
+                if (sent && wasCorked) {
+                    corkAgain();
+                }
+                return sent;
+            }
+        }
+
+        if (canBufferUntried(data.length())) [[unlikely]] {
+            BackPressure &buffer = getHttpResponseData()->buffer;
+            buffer.append(buf, hexLength);
+            buffer.append("\r\n", 2);
+            buffer.append(data.data(), data.length());
+            buffer.append("\r\n", 2);
+            return false;
+        }
+
         writeUnsignedHex((unsigned int) data.length());
         Super::write("\r\n", 2);
-        Super::write(data.data(), (int) data.length());
+        if (!Super::write(data.data(), (int) data.length()).second && wasCorked) {
+            corkAgain();
+        }
         return !Super::write("\r\n", 2).second;
     }
 
@@ -398,6 +463,7 @@ private:
                 Super::write("0\r\n\r\n", 5);
             }
 
+            uncorkLarge();
             markDone();
 
             /* We need to check if we should close this socket here now */
@@ -507,6 +573,9 @@ private:
             /* An empty chunk of tryEnd (optional) ends nothing: its total is still to come. Once the head is
              * out, only its total ends the body */
             if (httpResponseData->offset == totalSize || (!data.length() && !optional && !headWritten)) {
+                if (headWritten) {
+                    uncorkLarge();
+                }
                 markDone();
                 waitForClient();
 
@@ -930,7 +999,7 @@ public:
 
         /* Update status */
         httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED;
-        if (status.length() > 2 && (status[0] == '1' || ((status[0] == '2' || status[0] == '3') && status[1] == '0' && status[2] == '4'))) {
+        if (isBodilessStatus(status)) {
             httpResponseData->state |= HttpResponseData<SSL>::HTTP_WITHOUT_BODY | HttpResponseData<SSL>::HTTP_WITHOUT_LENGTH;
         }
 
@@ -1043,6 +1112,54 @@ public:
             return endBodiless(data.length(), closeConnection);
         }
         internalEnd(data, data.length(), false, true, closeConnection);
+    }
+
+    /* writeStatus, writeHeaderLines and end in one piece, for the usual response: nothing of it is written yet, nothing is
+     * special about its connection or framing, and all of it fits in the cork buffer. Else false, with nothing done */
+    bool tryEndWhole(std::string_view status, std::string_view lines, std::string_view data) {
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->state != HttpResponseData<SSL>::HTTP_RESPONSE_PENDING || isBodilessStatus(status)) {
+            return false;
+        }
+
+        std::string_view mark;
+#ifndef UWS_HTTPRESPONSE_NO_WRITEMARK
+        if (!Super::getLoopData()->noMark) {
+            mark = "uWebSockets: 20\r\n";
+        }
+#endif
+        std::string_view keepAlive = getContextData()->keepAliveLines;
+        char buf[20];
+        std::string_view length(buf, (size_t) utils::u64toa(data.length(), buf));
+
+        char *dst = Super::tryCorkReserve(9 + status.length() + 2 + lines.length() + 37 + mark.length() + keepAlive.length() + 16 + length.length() + 4 + data.length());
+        if (!dst) {
+            return false;
+        }
+        auto append = [&dst](std::string_view part) {
+            /* An empty view may have no data, and memcpy must not be given a null pointer */
+            if (part.length()) {
+                memcpy(dst, part.data(), part.length());
+                dst += part.length();
+            }
+        };
+        append("HTTP/1.1 ");
+        append(status);
+        append("\r\n");
+        append(lines);
+        append({Super::getLoopData()->dateLine, 37});
+        append(mark);
+        append(keepAlive);
+        append("Content-Length: ");
+        append(length);
+        append("\r\n\r\n");
+        append(data);
+
+        httpResponseData->state |= HttpResponseData<SSL>::HTTP_STATUS_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED;
+        httpResponseData->offset = httpResponseData->contentLength = data.length();
+        markDone();
+        waitForClient();
+        return true;
     }
 
     /* End the response with trailers behind its body, header lines as writeHeaderLines takes them. The body goes in chunks
@@ -1163,7 +1280,12 @@ public:
             }
             data = data.substr(0, std::min<uintmax_t>(data.length(), httpResponseData->contentLength > httpResponseData->offset ? httpResponseData->contentLength - httpResponseData->offset : 0));
             httpResponseData->offset += data.length();
-            return !data.length() || !Super::write(data.data(), (int) data.length()).second;
+            bool wasCorked = Super::isCorked();
+            bool failed = data.length() && Super::write(data.data(), (int) data.length()).second;
+            if (!failed && wasCorked) {
+                corkAgain();
+            }
+            return !failed;
         }
 
         ensureChunkedBodyStarted();
@@ -1248,7 +1370,8 @@ public:
     }
 
     /* Corks the response if possible. Leaves already corked socket be. */
-    HttpResponse *cork(MoveOnlyFunction<void()> &&handler) {
+    template <class F>
+    HttpResponse *cork(F &&handler) {
         if (!Super::isCorked() && Super::canCork()) {
             LoopData *loopData = Super::getLoopData();
             /* Remember our socket context so we can detect a WebSocket upgrade in the
@@ -1258,6 +1381,7 @@ public:
             try {
                 handler();
             } catch (...) {
+                /* Left corked, the socket would end the process at the end of this turn of the loop */
                 if (loopData->corkedSocket) {
                     static_cast<Super *>(loopData->corkedSocket)->uncork();
                 }
@@ -1276,16 +1400,23 @@ public:
                 return this;
             }
 
-            /* Timeout on uncork failure, since most writes will succeed while corked */
-            auto [written, failed] = static_cast<Super *>(newCorkedSocket)->uncork();
-
-            /* If we are no longer an HTTP socket then early return the new "this".
-             * We don't want to even overwrite timeout as it is set in upgrade already. */
             /* The pointer check alone is not enough: us_socket_context_adopt_socket() can
              * realloc the poll in place, leaving the upgraded WebSocket at our old address
              * (this == newCorkedSocket). The socket context always changes on upgrade. */
-            if (this != newCorkedSocket ||
-                us_socket_context(SSL, (struct us_socket_t *) newCorkedSocket) != preCorkContext) {
+            bool isUpgraded = this != newCorkedSocket ||
+                us_socket_context(SSL, (struct us_socket_t *) newCorkedSocket) != preCorkContext;
+
+            /* Timeout on uncork failure, since most writes will succeed while corked */
+            bool failed = true;
+            if (!isUpgraded && canBufferUntried(0)) [[unlikely]] {
+                Super::uncorkWithoutSending();
+            } else {
+                failed = static_cast<Super *>(newCorkedSocket)->uncork().second;
+            }
+
+            /* If we are no longer an HTTP socket then early return the new "this".
+             * We don't want to even overwrite timeout as it is set in upgrade already. */
+            if (isUpgraded) {
                 return static_cast<HttpResponse *>(newCorkedSocket);
             }
 
