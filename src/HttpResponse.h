@@ -133,8 +133,10 @@ private:
              * It is a connection close when either of the two parties say so but the
              * one party must tell the other one so.
              *
-             * This check also serves to limit writing the header only once. */
-            if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) == 0) {
+             * This check also serves to limit writing the header only once. Once the head is out
+             * (a write or a first tryEnd ended it) the connection is still closed, but nothing more
+             * can be said in the head. */
+            if ((httpResponseData->state & (HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE | HttpResponseData<SSL>::HTTP_WRITE_CALLED | HttpResponseData<SSL>::HTTP_END_CALLED)) == 0) {
                 writeHeader("Connection", "close");
             }
 
