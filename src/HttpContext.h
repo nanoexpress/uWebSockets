@@ -689,8 +689,16 @@ public:
             user.httpRequest->setParameterOffsets(&parameterOffsets);
 
             /* Middleware? Automatically respond to expectations */
-            if (user.httpRequest->getHeader("expect").data() && user.httpRequest->expectsContinue()) {
-                user.httpResponse->writeContinue();
+            if (user.httpRequest->getHeader("expect").data()) [[unlikely]] {
+                HttpRequest::Expectation expectation = user.httpRequest->getExpectation();
+                if (expectation == HttpRequest::EXPECTS_CONTINUE) {
+                    user.httpResponse->writeContinue();
+                } else if (expectation == HttpRequest::EXPECTS_OTHER && !getSocketContextDataS((us_socket_t *) user.httpResponse)->leavesExpectations) {
+                    /* The client may send its body or not: nothing behind this head is taken for a request. Closed as a
+                     * response is, not as refuse() does, so that a body on its way does not cost the client the answer */
+                    user.httpResponse->writeStatus("417 Expectation Failed")->end({}, true);
+                    return true;
+                }
             }
 
             handler(user.httpResponse, user.httpRequest);

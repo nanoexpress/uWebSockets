@@ -83,6 +83,9 @@ private:
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;
     unsigned int roundRobin = 0;
+
+    /* Whether the handlers get the requests that expect something other than 100-continue */
+    bool leavesExpectations = false;
 };
 
 }

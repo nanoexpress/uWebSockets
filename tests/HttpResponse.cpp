@@ -840,6 +840,68 @@ int main() {
         expectExchange(port, "GET /text HTTP/1.1\r\nHost: a\r\n\r\n\r\n", text, true, true);
         expectExchange(port, "\r\n", "", true, true);
 
+        /* Expect is one list over all of its fields. 100-continue alone is answered and the request handled, anything else is
+         * answered 417 and the connection closed: nothing behind that head is a request, neither its body nor what follows */
+        {
+            const std::string expected417 = "HTTP/1.1 417 Expectation Failed\r\nConnection: close\r\nuWebSockets: 20\r\nContent-Length: 0\r\n\r\n";
+            const std::string go = "HTTP/1.1 100 Continue\r\n\r\n";
+            auto get = [](const std::string &fields, const std::string &version = "1.1") {
+                return "GET /text HTTP/" + version + "\r\nHost: a\r\n" + fields + "\r\n";
+            };
+            for (const char *fields : {"Expect: 100-continue\r\n", "expect: 100-Continue\r\n", "Expect:  100-continue \r\n", "Expect: \t100-CONTINUE\t\r\n",
+                "Expect: 100-continue, 100-continue\r\n", "Expect: 100-continue \t,\t100-continue\r\n", "Expect: ,, 100-continue ,\r\n",
+                "Expect: 100-continue\r\nExpect: 100-continue\r\n", "Expect:\r\nExpect: 100-continue\r\n"}) {
+                expectExchange(port, get(fields), go + text, false);
+            }
+            for (const char *fields : {"", "Expect:\r\n", "Expect: ,\r\n", "Expect: , \t,\r\n", "X-Expect: foo\r\n"}) {
+                expectExchange(port, get(fields), text, false);
+            }
+            for (const char *fields : {"Expect: foo\r\n", "Expect: 100-continue, foo\r\n", "Expect: foo,100-continue\r\n", "Expect: 100-continue\r\nExpect: foo\r\n",
+                "Expect: foo\r\nExpect: 100-continue\r\n", "Expect: 100-continue foo\r\n", "Expect: 100-continue;a=b\r\n", "Expect: \"100-continue\"\r\n",
+                "Expect: 100-continu\r\n", "Expect: 100-continued\r\n"}) {
+                expectExchange(port, get(fields) + get(""), expected417, true);
+            }
+
+            /* HTTP 1.0 is sent no 1xx, and of 100-continue nothing else is due either */
+            bool closed;
+            std::string response = exchange(port, get("Expect: 100-continue\r\n", "1.0"), closed, false);
+            if (response.rfind("HTTP/1.1 200 OK\r\n", 0) != 0 || !closed) {
+                std::cerr << "HTTP 1.0 with 100-continue: ";
+                dump(response);
+                std::abort();
+            }
+
+            /* A body that looks like a request, all of it here, in chunks, or cut short; and one that came behind the answer */
+            std::string body = get("");
+            std::string length = "Content-Length: " + std::to_string(body.length()) + "\r\n";
+            auto post = [](const std::string &fields) {
+                return "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: foo\r\n" + fields + "\r\n";
+            };
+            expectExchange(port, post(length) + body, expected417, true);
+            expectExchange(port, post(length) + body + body, expected417, true);
+            expectExchange(port, post(length), expected417, true);
+            expectExchange(port, post(length) + body.substr(0, 20), expected417, true, true);
+            char size[16];
+            snprintf(size, sizeof(size), "%zx\r\n", body.length());
+            expectExchange(port, post("Transfer-Encoding: chunked\r\n") + size + body + "\r\n0\r\n\r\n" + body, expected417, true);
+            expectExchange(port, post("Content-Length: 300000\r\n") + std::string(300000, 'x') + body, expected417, true);
+            expectExchange(port, get("") + get("Expect: foo\r\n") + get(""), text + expected417, true);
+
+            /* An app can take them to its handlers, which are not sent the 100 Continue then */
+            for (bool leave : {true, false}) {
+                std::atomic<bool> set{false};
+                loop->defer([&app, &set, leave]() {
+                    app.leaveExpectations(leave);
+                    set.store(true);
+                });
+                while (!set.load()) {
+                    usleep(1000);
+                }
+                expectExchange(port, get("Expect: 100-continue, foo\r\n"), leave ? text : expected417, !leave);
+                expectExchange(port, get("Expect: 100-continue\r\n"), go + text, false);
+            }
+        }
+
         /* CONNECT to a host goes to connect() only: what any() answers would say that the tunnel is open. To a path it is
          * a method as any other */
         expectExchange(port, "CONNECT open:1 HTTP/1.1\r\nHost: a\r\n\r\n", text, false);
