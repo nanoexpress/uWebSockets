@@ -174,6 +174,8 @@ protected:
 
         /* What if another socket is corked? */
         getLoopData()->corkedSocket = this;
+        /* No answer waits in the buffer in front of what is written from here on */
+        getLoopData()->responseOffset = 0;
     }
 
     /* Returns whether we are corked or not */
