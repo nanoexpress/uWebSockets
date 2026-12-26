@@ -31,6 +31,7 @@
 
 #include "LoopData.h"
 #include "AsyncSocketData.h"
+#include "Utilities.h"
 
 namespace uWS {
 
@@ -198,23 +199,34 @@ protected:
     /* Returns the text representation of an IPv4 or IPv6 address */
     std::string_view addressAsText(std::string_view binary) {
         static thread_local char buf[64];
-        int ipLength = 0;
 
         if (!binary.length()) {
             return {};
         }
 
         unsigned char *b = (unsigned char *) binary.data();
+        char *end = buf;
 
+        /* By hand, snprintf takes thousands of instructions for this */
         if (binary.length() == 4) {
-            ipLength = snprintf(buf, 64, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            for (int i = 0; i < 4; i++) {
+                if (i) {
+                    *end++ = '.';
+                }
+                end += utils::u64toa(b[i], end);
+            }
         } else {
-            ipLength = snprintf(buf, 64, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x",
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
-                b[12], b[13], b[14], b[15]);
+            static const char palette[] = "0123456789abcdef";
+            for (int i = 0; i < 16; i++) {
+                if (i && i % 2 == 0) {
+                    *end++ = ':';
+                }
+                *end++ = palette[b[i] >> 4];
+                *end++ = palette[b[i] & 15];
+            }
         }
 
-        return {buf, (unsigned int) ipLength};
+        return {buf, (size_t) (end - buf)};
     }
 
     /* Returns the remote IP address or empty string on failure */
