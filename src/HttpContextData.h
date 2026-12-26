@@ -75,6 +75,8 @@ private:
     void *upgradedWebSocket = nullptr;
     /* The socket whose requests are being parsed and handled */
     void *parsedSocket = nullptr;
+    /* The socket whose filter or onWritable runs. An upgrade in there puts the new one in its place */
+    void *calledSocket = nullptr;
 
     HttpTimeouts timeouts;
     /* The header lines of their keepAlive */

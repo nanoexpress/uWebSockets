@@ -691,6 +691,8 @@ public:
         if (httpContextData->parsedSocket == this) {
             /* We need to tell the Http parser that we changed socket */
             httpContextData->upgradedWebSocket = webSocket;
+        } else if (httpContextData->calledSocket == this) {
+            httpContextData->calledSocket = webSocket;
         }
 
         /* Arm maxLifetime timeout */
@@ -737,6 +739,9 @@ public:
         RawSocket<SSL> *rawSocket = httpContextData->rawSocketContext->adopt((us_socket_t *) this, std::move(asyncSocketData), userData);
         /* A pause was one of the request */
         rawSocket->AsyncSocket<SSL>::startReading(AsyncSocketData<SSL>::PAUSE | AsyncSocketData<SSL>::HELD_REQUESTS);
+        if (httpContextData->calledSocket == this) {
+            httpContextData->calledSocket = rawSocket;
+        }
         if (isParsed) {
             httpContextData->upgradedWebSocket = rawSocket;
         } else {
