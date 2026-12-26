@@ -1,8 +1,57 @@
 #include <iostream>
 #include <cassert>
 #include <string>
+#include <tuple>
+#include <vector>
 
 #include "../src/HttpParser.h"
+
+/* What a parser made of requests that came in the given reads */
+struct Parsed {
+    int requests = 0, ends = 0;
+    void *returned = nullptr;
+    unsigned int err = 0;
+    std::string url, fullUrl, query;
+
+    bool accepted() {
+        return returned == (void *) 13;
+    }
+};
+
+static Parsed parse(std::vector<std::string> reads) {
+    Parsed parsed;
+    uWS::HttpParser parser;
+    for (std::string &read : reads) {
+        unsigned int length = (unsigned int) read.size();
+        read.append(uWS::MINIMUM_HTTP_POST_PADDING, 'E');
+        std::tie(parsed.err, parsed.returned) = parser.consumePostPadded(read.data(), length, (void *) 13, nullptr, [&parsed](void *s, uWS::HttpRequest *req) -> void * {
+            parsed.requests++;
+            parsed.url = req->getUrl();
+            parsed.fullUrl = req->getFullUrl();
+            parsed.query = req->getQuery();
+            return s;
+        }, [&parsed](void *s, std::string_view, uint64_t remaining) -> void * {
+            parsed.ends += !remaining;
+            return s;
+        });
+        if (!parsed.accepted()) {
+            break;
+        }
+    }
+    return parsed;
+}
+
+/* The request cut in two reads at the given byte */
+static std::vector<std::string> cut(const std::string &request, size_t at) {
+    return {request.substr(0, at), request.substr(at)};
+}
+
+static void require(bool ok, const std::string &what) {
+    if (!ok) {
+        std::cerr << "Failed: " << what << std::endl;
+        std::exit(1);
+    }
+}
 
 int main() {
     /* RFC 9112 3.2: the request target is visible ASCII, so raw UTF-8 and DEL get a 400.
@@ -230,5 +279,31 @@ int main() {
                       << ", got requests=" << requests << std::endl;
             return 1;
         }
+    }
+
+    /* An absolute URL is routed by its path, / when it has none (RFC 9112 3.2.2, RFC 9110 4.2.3), in any pieces;
+     * getFullUrl() has all of it. OPTIONS * too, and an empty Host is valid (RFC 9112 3.2) */
+    struct {
+        std::string target, url, query;
+    } absolute[] = {
+        {"http://example.com/path?x=1", "/path", "x=1"},
+        {"http://example.com", "/", ""},
+        {"http://example.com?x=1", "/", "x=1"},
+        {"HTTPS://u:p@example.com:8080/p/q", "/p/q", ""},
+    };
+    for (auto &a : absolute) {
+        std::string request = "GET " + a.target + " HTTP/1.1\r\nHost:\r\n\r\n";
+        for (size_t at = 1; at <= request.length(); at++) {
+            Parsed parsed = parse(cut(request, at));
+            require(parsed.accepted() && parsed.url == a.url && parsed.fullUrl == a.target && parsed.query == a.query, a.target + " cut at " + std::to_string(at));
+        }
+    }
+    for (std::string target : {"http://exa<mple.com/p", "http://a\\b/p", "http://a{b}/", "http://a|b", "http", "http:/a", "://a", "a"}) {
+        require(!parse({"GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n"}).accepted(), target);
+    }
+    std::string asterisk = "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n";
+    for (size_t at = 1; at <= asterisk.length(); at++) {
+        Parsed parsed = parse(cut(asterisk, at));
+        require(parsed.accepted() && parsed.url == "*", "OPTIONS * cut at " + std::to_string(at));
     }
 }
