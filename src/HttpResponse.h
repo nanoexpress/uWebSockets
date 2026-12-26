@@ -259,6 +259,30 @@ private:
         expectWithin(seconds);
     }
 
+    /* Closes the connection once the response is out. While the client still sends the body of its request, a close has the
+     * kernel answer that with a reset, and the client lose what it has not read yet of the response. So only the end is sent
+     * then, and what comes is read and dropped, until the client closes, too much of it came or the time is over: 4 to 8
+     * seconds, which nothing sets again (RFC 9112 9.6) */
+    void closeAfterResponse() {
+        /* In a handler of this connection the parser does not know yet whether there is a body. It asks again behind it */
+        if (getContextData()->parsedSocket == this) {
+            return;
+        }
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        if (httpResponseData->isStreamingBody()) {
+            httpResponseData->received_bytes_per_timeout = 0;
+            httpResponseData->readingStoppedBy = 0;
+            Super::changePoll(us_poll_events((us_poll_t *) this) | Super::POLL_READABLE);
+            Super::shutdown();
+            httpResponseData->startedAt = 0;
+            expectWithin(LIBUS_TIMEOUT_GRANULARITY);
+            return;
+        }
+        Super::shutdown();
+        /* We need to force close after sending FIN since we want to hinder clients from keeping to send their huge data */
+        Super::close();
+    }
+
     /* Called once a request is all there: the client has no timeout, unless it has to take the response or, after that, to
      * send another request. A file has a tick of its own */
     void waitAfterRequest() {
@@ -360,10 +384,7 @@ private:
                 if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                     if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                         if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                            ((AsyncSocket<SSL> *) this)->shutdown();
-                            /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                            ((AsyncSocket<SSL> *) this)->close();
+                            closeAfterResponse();
                             return true;
                         }
                     }
@@ -473,10 +494,7 @@ private:
                     if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                         if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                             if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                                ((AsyncSocket<SSL> *) this)->shutdown();
-                                /* We need to force close after sending FIN since we want to hinder
-                                * clients from keeping to send their huge data */
-                                ((AsyncSocket<SSL> *) this)->close();
+                                closeAfterResponse();
                             }
                         }
                     }
@@ -761,6 +779,17 @@ public:
 
     /* Closes the connection, whether it has a request or not. What was written is sent as far as the kernel takes it */
     void closeConnection() {
+        Super::uncork();
+        Super::close();
+    }
+
+    /* The same in the handler of a request, without what it has written since it was called: the answers to the requests in
+     * front of it go out alone. With onlyAlone that is dropped only when there are no such answers */
+    void closeConnectionWithoutResponse(bool onlyAlone) {
+        LoopData *loopData = Super::getLoopData();
+        if (Super::isCorked() && loopData->corkOffset > loopData->responseOffset && !(onlyAlone && loopData->responseOffset)) {
+            loopData->corkOffset = loopData->responseOffset;
+        }
         Super::uncork();
         Super::close();
     }
@@ -1224,10 +1253,7 @@ public:
             if (httpResponseData->state & HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE) {
                 if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) == 0) {
                     if (((AsyncSocket<SSL> *) this)->getBufferedAmount() == 0) {
-                        ((AsyncSocket<SSL> *) this)->shutdown();
-                        /* We need to force close after sending FIN since we want to hinder
-                        * clients from keeping to send their huge data */
-                        ((AsyncSocket<SSL> *) this)->close();
+                        closeAfterResponse();
                     }
                 }
             }
