@@ -24,6 +24,8 @@
  * to unsigned length for everything to/from uSockets - this would however remove the opportunity
  * to signal error with -1 (which is how the entire UNIX syscalling is built). */
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <iostream>
 
@@ -63,6 +65,8 @@ struct AsyncSocket {
     template <bool> friend struct RawSocketContext;
 
 private:
+    template <bool> friend struct AsyncSocket;
+
     /* The events a poll can be changed to. uSockets has names for them, but only in its internal headers */
     static const int POLL_READABLE = 1;
 #ifdef LIBUS_USE_EPOLL
@@ -99,6 +103,12 @@ private:
         return us_poll_events((us_poll_t *) this) & POLL_WRITABLE;
     }
 
+    /* Whether something waits for the kernel, which had no room for it and tells when it has: a send() before that is most
+     * likely in vain. (Nothing is in the cork buffer then) */
+    bool isBufferingUntilWritable() {
+        return getAsyncSocketData()->buffer.length() && isWaitingToWrite() && !us_socket_is_closed(SSL, (us_socket_t *) this);
+    }
+
     int writeToSocket(const char *src, int length, int msgMore) {
         int written = us_socket_write(SSL, (us_socket_t *) this, src, length, msgMore);
         getAsyncSocketData()->bytesSent += (unsigned int) written;
@@ -116,7 +126,6 @@ public:
         LoopData *loopData = (LoopData *) us_loop_ext(us_socket_context_loop(SSL, context));
         us_socket_t *s = (us_socket_t *) loopData->corkedAgain;
         if (s && us_socket_context(SSL, s) == context) {
-            loopData->corkedAgain = nullptr;
             ((AsyncSocket *) s)->uncork();
         }
     }
@@ -161,6 +170,7 @@ protected:
     void uncorkWithoutSending() {
         if (isCorked()) {
             getLoopData()->corkedSocket = nullptr;
+            getLoopData()->corkedAgain = nullptr;
         }
     }
 
@@ -183,9 +193,17 @@ protected:
         return getLoopData()->corkedSocket == this;
     }
 
-    /* Returns whether we could cork (it is free) */
+    /* Returns whether we could cork (it is free). A socket that is corked again gives way: what it has is sent */
     bool canCork() {
-        return getLoopData()->corkedSocket == nullptr;
+        LoopData *loopData = getLoopData();
+        if (loopData->corkedAgain && loopData->corkedAgain != this) [[unlikely]] {
+            if (loopData->isCorkedAgainSSL) {
+                ((AsyncSocket<true> *) loopData->corkedAgain)->uncork();
+            } else {
+                ((AsyncSocket<false> *) loopData->corkedAgain)->uncork();
+            }
+        }
+        return loopData->corkedSocket == nullptr;
     }
 
     /* Returns a suitable buffer for temporary assemblation of send data */
@@ -233,13 +251,54 @@ protected:
         LoopData *loopData = getLoopData();
         if (loopData->corkedSocket != this || us_socket_is_closed(SSL, (us_socket_t *) this)
             || getAsyncSocketData()->buffer.length()
-            || LoopData::CORK_BUFFER_SIZE - loopData->corkOffset < length) {
+            || LoopData::CORK_BUFFER_SIZE - loopData->corkOffset < length
+            /* write sends it instead */
+            || (!SSL && length >= LARGE_PIECE && isCorkedForLarge())) {
             return nullptr;
         }
 
         char *dst = loopData->corkBuffer + loopData->corkOffset;
         loopData->corkOffset += (unsigned int) length;
         return dst;
+    }
+
+    /* Whether writeThrough() can be called: nothing waits, no other socket is corked and the header fits behind what is */
+    bool canWriteThrough(size_t headerLength) {
+        LoopData *loopData = getLoopData();
+        return (loopData->corkedSocket == this || !loopData->corkedSocket)
+            && LoopData::CORK_BUFFER_SIZE - loopData->corkOffset >= headerLength
+            && !us_socket_is_closed(SSL, (us_socket_t *) this) && !getAsyncSocketData()->buffer.length();
+    }
+
+    /* Writes what is corked and three parts with one call to the system, and keeps what has to wait. Returns false for
+     * backpressure. The socket is uncorked, as behind any write that does not fit the buffer: what follows in the response
+     * has a part in front of it that is sent, and is not to be dropped when the connection is closed */
+    bool writeThrough(std::string_view header, std::string_view payload, std::string_view trailer) {
+        LoopData *loopData = getLoopData();
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        memcpy(loopData->corkBuffer + loopData->corkOffset, header.data(), header.length());
+        std::string_view parts[3] = {{loopData->corkBuffer, loopData->corkOffset + header.length()}, payload, trailer};
+        loopData->corkOffset = 0;
+        loopData->corkedSocket = nullptr;
+        loopData->corkedAgain = nullptr;
+
+        size_t written = (size_t) us_socket_write3(SSL, (us_socket_t *) this, parts[0].data(), (int) parts[0].length(),
+            payload.data(), (int) payload.length(), trailer.data(), (int) trailer.length());
+        asyncSocketData->bytesSent += written;
+
+        bool sent = written == parts[0].length() + payload.length() + trailer.length();
+        if (!sent) {
+            /* At once, or the few bytes of the trailer double the room for the payload */
+            asyncSocketData->buffer.reserve(parts[0].length() + payload.length() + trailer.length() - written);
+        }
+        for (std::string_view part : parts) {
+            size_t skipped = std::min(written, part.length());
+            written -= skipped;
+            if (skipped < part.length()) {
+                asyncSocketData->buffer.append(part.data() + skipped, part.length() - skipped);
+            }
+        }
+        return sent;
     }
 
     /* Returns the user space backpressure. */
@@ -395,6 +454,10 @@ protected:
         if (length) {
             if (loopData->corkedSocket == this) {
                 /* We are corked */
+                if (!SSL && length >= LARGE_PIECE && loopData->corkOffset && isCorkedForLarge()) {
+                    /* The next piece of a large response: copying it takes more than sending it with what waits */
+                    return uncorkWith(src, length, optionally);
+                }
                 if (LoopData::CORK_BUFFER_SIZE - loopData->corkOffset >= (unsigned int) length) {
                     /* If the entire chunk fits in cork buffer */
                     memcpy(loopData->corkBuffer + loopData->corkOffset, src, (unsigned int) length);
@@ -412,8 +475,10 @@ protected:
                         return {written + (int) stripped, failed};
                     }
 
-                    /* For non-SSL we take the penalty of two syscalls */
-                    return uncork(src, length, optionally);
+                    if (SSL || !loopData->corkOffset || length > INT_MAX - (int) LoopData::CORK_BUFFER_SIZE) {
+                        return uncork(src, length, optionally);
+                    }
+                    return uncorkWith(src, length, optionally);
                 }
             } else {
                 /* We are not corked */
@@ -446,6 +511,41 @@ protected:
         return {length, false};
     }
 
+    /* From this length on a piece of a large response is not copied into the cork buffer */
+    static const int LARGE_PIECE = 1536;
+
+    /* Whether this socket was corked again behind a write that did not fit, for the next writes of the same response */
+    bool isCorkedForLarge() {
+        LoopData *loopData = getLoopData();
+        return loopData->corkedAgain == this && loopData->responseOffset == LoopData::CORK_BUFFER_SIZE;
+    }
+
+    /* uncork(src, length, optionally) with something in the cork buffer and nothing buffered, in one syscall. Not for SSL */
+    std::pair<int, bool> uncorkWith(const char *src, int length, bool optionally) {
+        LoopData *loopData = getLoopData();
+        AsyncSocketData<SSL> *asyncSocketData = getAsyncSocketData();
+        int corked = (int) loopData->corkOffset;
+        loopData->corkedSocket = nullptr;
+        loopData->corkedAgain = nullptr;
+        loopData->corkOffset = 0;
+
+        int written = us_socket_write2(0, (us_socket_t *) this, loopData->corkBuffer, corked, src, length);
+        asyncSocketData->bytesSent += (unsigned int) written;
+        if (written == corked + length) {
+            return {length, false};
+        }
+
+        int left = std::max(corked - written, 0), taken = std::max(written - corked, 0);
+        if (optionally) {
+            asyncSocketData->buffer.append(loopData->corkBuffer + corked - left, (size_t) left);
+            return {taken, true};
+        }
+        asyncSocketData->buffer.reserve((size_t) (left + length - taken));
+        asyncSocketData->buffer.append(loopData->corkBuffer + corked - left, (size_t) left);
+        asyncSocketData->buffer.append(src + taken, (size_t) (length - taken));
+        return {length, true};
+    }
+
     /* Uncork this socket and flush or buffer any corked and/or passed data. It is essential to remember doing this. */
     /* It does NOT count bytes written from cork buffer (they are already accounted for in the write call responsible for its corking)! */
     std::pair<int, bool> uncork(const char *src = nullptr, int length = 0, bool optionally = false) {
@@ -453,6 +553,7 @@ protected:
 
         if (loopData->corkedSocket == this) {
             loopData->corkedSocket = nullptr;
+            loopData->corkedAgain = nullptr;
 
             if (loopData->corkOffset) {
                 /* Corked data is already accounted for via its write call */
