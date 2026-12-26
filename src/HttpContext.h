@@ -68,8 +68,6 @@ private:
         return (HttpContextData<SSL> *) us_socket_context_ext(SSL, getSocketContext(s));
     }
 
-    static constexpr auto &hasToken = HttpRequest::hasToken;
-
     /* The socket is corked for all the requests of a read, until a response does not fit the cork buffer and sends it
      * off. Each request behind that one is corked for its own handler, else every write of it would be a send of its
      * own. What closes the connection meanwhile sends the buffer first, see corkedAgain. Rare, so out of line */
@@ -225,6 +223,7 @@ private:
 
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
+            ((AsyncSocket<SSL> *) s)->getLoopData()->responseOffset = 0;
 
             /* Mark that we are inside the parser now */
             httpContextData->parsedSocket = s;
@@ -261,10 +260,10 @@ private:
                  * follows may not be a request of the client: the connection is closed after it (RFC 9112 6.1) */
                 if (httpRequest->isAncient()) {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_ANCIENT;
-                    if (!hasToken(httpRequest->getHeader("connection"), "keep-alive") || httpRequest->getHeader("transfer-encoding").data()) {
+                    if (!httpRequest->hasConnectionOption("keep-alive") || httpRequest->getHeader("transfer-encoding").data()) {
                         httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
                     }
-                } else if (httpRequest->getHeader("connection").length() == 5) {
+                } else if (httpRequest->isLast()) {
                     httpResponseData->state |= HttpResponseData<SSL>::HTTP_CONNECTION_CLOSE;
                 }
 

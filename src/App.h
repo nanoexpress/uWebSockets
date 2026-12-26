@@ -328,7 +328,11 @@ public:
 
     /* Closes all sockets including listen sockets. */
     TemplatedApp &&close() {
-        AsyncSocket<SSL>::sendCorkedAgain((struct us_socket_context_t *) httpContext);
+        LoopData *loopData = (LoopData *) us_loop_ext(us_socket_context_loop(SSL, (struct us_socket_context_t *) httpContext));
+        us_socket_t *corked = (us_socket_t *) loopData->corkedSocket;
+        if (corked && us_socket_context(SSL, corked) == (struct us_socket_context_t *) httpContext) {
+            ((HttpResponse<SSL> *) corked)->sendAnswers();
+        }
         us_socket_context_close(SSL, (struct us_socket_context_t *) httpContext);
         for (void *webSocketContext : webSocketContexts) {
             us_socket_context_close(SSL, (struct us_socket_context_t *) webSocketContext);
