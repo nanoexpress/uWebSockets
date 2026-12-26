@@ -27,6 +27,8 @@
 
 #ifdef UWS_USE_SIMDUTF
   #include <simdutf.h>
+#elif defined(__AVX2__) && !defined(UWS_NO_SIMD)
+  #include <immintrin.h>
 #endif
 
 namespace uWS {
@@ -122,6 +124,129 @@ T cond_byte_swap(T value) {
 static bool isValidUtf8(unsigned char *s, size_t length)
 {
     return simdutf::validate_utf8((const char *)s, length);
+}
+
+#elif defined(__AVX2__) && !defined(UWS_NO_SIMD)
+
+/* Checks one block of 32 bytes given the block before it, returns non-zero bytes on error.
+ * The lookup algorithm of Keiser and Lemire, "Validating UTF-8 In Less Than One Instruction Per Byte":
+ * three nibble lookups classify every pair of adjacent bytes, a fourth test places the 3rd and 4th byte */
+static inline __m256i utf8CheckBlock(__m256i input, __m256i prev) {
+    enum : char {
+        TOO_SHORT = 1 << 0, TOO_LONG = 1 << 1, OVERLONG_3 = 1 << 2, TOO_LARGE = 1 << 3, SURROGATE = 1 << 4,
+        OVERLONG_2 = 1 << 5, TOO_LARGE_1000 = 1 << 6, OVERLONG_4 = 1 << 6, TWO_CONTS = (char) (1 << 7),
+        CARRY = (char) (TOO_SHORT | TOO_LONG | TWO_CONTS)
+    };
+    const __m256i lowNibbles = _mm256_set1_epi8(0x0f);
+    __m256i shifted = _mm256_permute2x128_si256(prev, input, 0x21);
+    __m256i prev1 = _mm256_alignr_epi8(input, shifted, 15);
+    __m256i prev2 = _mm256_alignr_epi8(input, shifted, 14);
+    __m256i prev3 = _mm256_alignr_epi8(input, shifted, 13);
+
+    __m256i byte1High = _mm256_shuffle_epi8(_mm256_setr_epi8(
+        TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG,
+        TWO_CONTS, TWO_CONTS, TWO_CONTS, TWO_CONTS,
+        TOO_SHORT | OVERLONG_2, TOO_SHORT, TOO_SHORT | OVERLONG_3 | SURROGATE, TOO_SHORT | TOO_LARGE | TOO_LARGE_1000 | OVERLONG_4,
+        TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG, TOO_LONG,
+        TWO_CONTS, TWO_CONTS, TWO_CONTS, TWO_CONTS,
+        TOO_SHORT | OVERLONG_2, TOO_SHORT, TOO_SHORT | OVERLONG_3 | SURROGATE, TOO_SHORT | TOO_LARGE | TOO_LARGE_1000 | OVERLONG_4
+    ), _mm256_and_si256(_mm256_srli_epi16(prev1, 4), lowNibbles));
+    __m256i byte1Low = _mm256_shuffle_epi8(_mm256_setr_epi8(
+        CARRY | OVERLONG_3 | OVERLONG_2 | OVERLONG_4, CARRY | OVERLONG_2, CARRY, CARRY, CARRY | TOO_LARGE,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000 | SURROGATE,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000,
+        CARRY | OVERLONG_3 | OVERLONG_2 | OVERLONG_4, CARRY | OVERLONG_2, CARRY, CARRY, CARRY | TOO_LARGE,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000 | SURROGATE,
+        CARRY | TOO_LARGE | TOO_LARGE_1000, CARRY | TOO_LARGE | TOO_LARGE_1000
+    ), _mm256_and_si256(prev1, lowNibbles));
+    __m256i byte2High = _mm256_shuffle_epi8(_mm256_setr_epi8(
+        TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE_1000 | OVERLONG_4,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE, TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+        TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT,
+        TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE_1000 | OVERLONG_4,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | OVERLONG_3 | TOO_LARGE,
+        TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE, TOO_LONG | OVERLONG_2 | TWO_CONTS | SURROGATE | TOO_LARGE,
+        TOO_SHORT, TOO_SHORT, TOO_SHORT, TOO_SHORT
+    ), _mm256_and_si256(_mm256_srli_epi16(input, 4), lowNibbles));
+    __m256i special = _mm256_and_si256(_mm256_and_si256(byte1High, byte1Low), byte2High);
+
+    /* A byte two after a 3 or 4 byte lead, or three after a 4 byte lead, has to be a continuation */
+    __m256i isThird = _mm256_subs_epu8(prev2, _mm256_set1_epi8((char) (0xe0 - 0x80)));
+    __m256i isFourth = _mm256_subs_epu8(prev3, _mm256_set1_epi8((char) (0xf0 - 0x80)));
+    __m256i must23 = _mm256_and_si256(_mm256_or_si256(isThird, isFourth), _mm256_set1_epi8((char) 0x80));
+    return _mm256_xor_si256(must23, special);
+}
+
+/* Validates text that starts at a character boundary */
+static inline bool isValidUtf8Blocks(unsigned char *s, size_t length) {
+    /* A block that ends inside a character leaves these bytes non-zero */
+    const __m256i incomplete = _mm256_setr_epi8(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, (char) (0xf0 - 1), (char) (0xe0 - 1), (char) (0xc0 - 1));
+    __m256i error = _mm256_setzero_si256();
+    __m256i prev = _mm256_setzero_si256();
+    size_t i = 0;
+    for (; i + 32 <= length; i += 32) {
+        __m256i input = _mm256_loadu_si256((const __m256i *) (s + i));
+        if (_mm256_movemask_epi8(input)) {
+            error = _mm256_or_si256(error, utf8CheckBlock(input, prev));
+        } else {
+            error = _mm256_or_si256(error, _mm256_subs_epu8(prev, incomplete));
+        }
+        prev = input;
+    }
+    if (i != length) {
+        /* Zero padding ends a character cut off by the end of the text, which is the error we want */
+        unsigned char padded[32] = {};
+        memcpy(padded, s + i, length - i);
+        error = _mm256_or_si256(error, utf8CheckBlock(_mm256_loadu_si256((const __m256i *) padded), prev));
+    } else {
+        error = _mm256_or_si256(error, _mm256_subs_epu8(prev, incomplete));
+    }
+    return _mm256_testz_si256(error, error);
+}
+
+/* Same verdict for every input as the scalar validator below, many times faster on text with
+ * multi-byte characters. ASCII is skipped with 128-bit loads and never reaches the 256-bit code,
+ * so text that is all ASCII (the common case) pays nothing for it */
+static bool isValidUtf8(unsigned char *s, size_t length)
+{
+    for (; length >= 32; s += 32, length -= 32) {
+        __m128i lo = _mm_loadu_si128((const __m128i *) s);
+        __m128i hi = _mm_loadu_si128((const __m128i *) (s + 16));
+        if (_mm_movemask_epi8(_mm_or_si128(lo, hi))) {
+            return isValidUtf8Blocks(s, length);
+        }
+    }
+
+    /* What is left is shorter than a block: two loads that overlap cover it */
+    uint64_t bits = 0;
+    if (length >= 16) {
+        __m128i head = _mm_loadu_si128((const __m128i *) s);
+        __m128i tail = _mm_loadu_si128((const __m128i *) (s + length - 16));
+        bits = (uint64_t) _mm_movemask_epi8(_mm_or_si128(head, tail));
+    } else if (length >= 8) {
+        uint64_t head, tail;
+        memcpy(&head, s, 8);
+        memcpy(&tail, s + length - 8, 8);
+        bits = (head | tail) & 0x8080808080808080;
+    } else if (length >= 4) {
+        uint32_t head, tail;
+        memcpy(&head, s, 4);
+        memcpy(&tail, s + length - 4, 4);
+        bits = (head | tail) & 0x80808080;
+    } else {
+        for (size_t i = 0; i < length; i++) {
+            bits |= s[i] & 0x80;
+        }
+    }
+    return !bits || isValidUtf8Blocks(s, length);
 }
 
 #else
@@ -302,7 +427,23 @@ protected:
 
     template <int DESTINATION>
     static inline void unmaskImprecise8(char *src, uint64_t mask, unsigned int length) {
-        for (unsigned int n = (length >> 3) + 1; n; n--) {
+        unsigned int n = (length >> 3) + 1;
+        if constexpr (DESTINATION == 14) {
+            /* A destination 14 bytes back overlaps the source at a distance the compiler does not
+             * vectorize word by word. Reading four words before storing any of them is the same
+             * bytes in a shape it does */
+            for (; n >= 4; n -= 4) {
+                uint64_t loaded[4];
+                memcpy(loaded, src, 32);
+                loaded[0] ^= mask;
+                loaded[1] ^= mask;
+                loaded[2] ^= mask;
+                loaded[3] ^= mask;
+                memcpy(src - DESTINATION, loaded, 32);
+                src += 32;
+            }
+        }
+        for (; n; n--) {
             uint64_t loaded;
             memcpy(&loaded, src, 8);
             loaded ^= mask;
@@ -331,10 +472,21 @@ protected:
             memcpy(&maskInt, mask, 8);
             unmaskImprecise8<HEADER_SIZE>(src, maskInt, length);
         } else {
-            char mask[4] = {src[-4], src[-3], src[-2], src[-1]};
+            char mask[8] = {src[-4], src[-3], src[-2], src[-1], src[-4], src[-3], src[-2], src[-1]};
+            uint64_t wideMaskInt;
+            memcpy(&wideMaskInt, mask, 8);
+            /* Whole words first. Only the rest goes 4 bytes at a time, which is what keeps the last
+             * store short of the next frame: the bytes read and written are the same as without */
+            for (unsigned int n = length >> 3; n; n--) {
+                uint64_t loaded;
+                memcpy(&loaded, src, 8);
+                loaded ^= wideMaskInt;
+                memcpy(src - HEADER_SIZE, &loaded, 8);
+                src += 8;
+            }
             uint32_t maskInt;
             memcpy(&maskInt, mask, 4);
-            unmaskImprecise4<HEADER_SIZE>(src, maskInt, length);
+            unmaskImprecise4<HEADER_SIZE>(src, maskInt, length & 7);
         }
     }
 
@@ -347,6 +499,17 @@ protected:
     }
 
     static inline void unmaskInplace(char *data, char *stop, char *mask) {
+        /* Whole words first. The byte loop below stores through a char pointer, which may alias the
+         * mask: it has to reload the mask after every store and cannot be vectorized */
+        uint64_t wideMask;
+        memcpy(&wideMask, mask, 4);
+        memcpy(((char *) &wideMask) + 4, mask, 4);
+        for (; stop - data >= 8; data += 8) {
+            uint64_t loaded;
+            memcpy(&loaded, data, 8);
+            loaded ^= wideMask;
+            memcpy(data, &loaded, 8);
+        }
         while (data < stop) {
             *(data++) ^= mask[0];
             *(data++) ^= mask[1];
@@ -483,6 +646,34 @@ public:
         if (wState->state.wantsHead) {
             parseNext:
             while (length >= SHORT_MESSAGE_HEADER) {
+
+                /* Fast path for the common frame: a whole unfragmented text or binary message with a
+                 * short header, uncompressed, while no fragmented message is under way. It has nothing
+                 * to check in the header and leaves the state as it found it */
+                if constexpr (isServer) {
+                    unsigned char first = (unsigned char) src[0];
+                    unsigned int payLength = payloadLength(src);
+                    if ((first == (128 | TEXT) || first == (128 | BINARY)) && payLength < 126 && payLength + SHORT_MESSAGE_HEADER <= length
+                        && wState->state.opStack == -1 && wState->state.lastFin) {
+                        if (Impl::refusePayloadLength(payLength, wState, user)) {
+                            wState->state.opCode[++wState->state.opStack] = (OpCode) (first & 15);
+                            Impl::forceClose(wState, user, ERR_TOO_BIG_MESSAGE);
+                            return;
+                        }
+                        unmaskImpreciseCopyMask<SHORT_MESSAGE_HEADER>(src + SHORT_MESSAGE_HEADER, payLength);
+                        wState->state.opCode[0] = (OpCode) (first & 15);
+                        if (Impl::handleFragment(src, payLength, 0, first & 15, true, wState, user)) {
+                            wState->state.opStack = 0;
+                            return;
+                        }
+                        src += payLength + SHORT_MESSAGE_HEADER;
+                        length -= payLength + SHORT_MESSAGE_HEADER;
+                        if (wState->state.spillLength) {
+                            wState->state.spillLength = 0;
+                        }
+                        continue;
+                    }
+                }
 
                 // invalid reserved bits / invalid opcodes / invalid control frames / set compressed frame
                 if ((rsv1(src) && !Impl::setCompressed(wState, user)) || rsv23(src) || (getOpCode(src) > 2 && getOpCode(src) < 8) ||
