@@ -97,7 +97,9 @@ private:
         HTTP_WRITE_CALLED = 2, // used
         HTTP_END_CALLED = 4, // used
         HTTP_RESPONSE_PENDING = 8, // used
-        HTTP_CONNECTION_CLOSE = 16 // used
+        HTTP_CONNECTION_CLOSE = 16, // used
+        HTTP_IN_REQUEST_HANDLER = 32, // used, for upgradeRaw
+        HTTP_UPGRADE_RAW = 64 // used, upgradeRaw was called in the request handler
     };
 
     /* Per socket event handlers */

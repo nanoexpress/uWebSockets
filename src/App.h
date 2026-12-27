@@ -480,6 +480,21 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* What becomes of the connections HttpResponse::upgradeRaw takes out of HTTP. To be called once */
+    TemplatedApp &&raw(RawSocketBehavior<SSL> &&behavior) {
+        if (httpContext && !httpContext->getSocketContextData()->rawSocketContext) {
+            auto *rawSocketContext = RawSocketContext<SSL>::create((us_socket_context_t *) httpContext, std::move(behavior));
+            httpContext->getSocketContextData()->rawSocketContext = rawSocketContext;
+
+            /* Closed and freed as the contexts of WebSockets are */
+            webSocketContextDeleters.push_back([rawSocketContext]() {
+                rawSocketContext->free();
+            });
+            webSocketContexts.push_back((void *) rawSocketContext);
+        }
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     /* Browse to a server name, changing the router to this domain */
     TemplatedApp &&domain(std::string serverName) {
         HttpContextData<SSL> *httpContextData = httpContext->getSocketContextData();

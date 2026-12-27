@@ -47,6 +47,8 @@ template <bool SSL>
 struct HttpResponse : public AsyncSocket<SSL> {
     /* Solely used for getHttpResponseData() */
     template <bool> friend struct TemplatedApp;
+    /* Solely used for becomeRaw() */
+    template <bool> friend struct HttpContext;
     typedef AsyncSocket<SSL> Super;
 private:
     HttpResponseData<SSL> *getHttpResponseData() {
@@ -111,6 +113,19 @@ private:
             writeHeader("uWebSockets", "20");
         }
 #endif
+    }
+
+    /* Makes the connection a raw socket. This response is gone then, and the open handler is still to be called */
+    RawSocket<SSL> *becomeRaw(void *userData, bool isReading) {
+        /* The responses before this one */
+        Super::uncork();
+
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        AsyncSocketData<SSL> asyncSocketData(std::move((AsyncSocketData<SSL> &) *httpResponseData));
+        httpResponseData->~HttpResponseData<SSL>();
+
+        HttpContext<SSL> *httpContext = (HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this);
+        return httpContext->getSocketContextData()->rawSocketContext->adopt((us_socket_t *) this, std::move(asyncSocketData), userData, isReading);
     }
 
     /* Returns true on success, indicating that it might be feasible to write more data.
@@ -376,6 +391,36 @@ public:
         if (webSocketContextData->openHandler) {
             webSocketContextData->openHandler(webSocket);
         }
+    }
+
+    /* Takes the connection out of HTTP: from here on it is a RawSocket with the behavior of App::raw and this user data,
+     * and nothing more is to be called on this response. The answer to the request, if there is one, is for the open
+     * handler to write. That is called with what the client sent behind the head of the request: once the request handler
+     * returned, or, if upgradeRaw comes later than that, right away. Returns false, and does nothing, if a part of the
+     * response is written, onData or onWritable is attached, more of a body is to come, the connection is closed, or
+     * App::raw was not called */
+    bool upgradeRaw(void *userData = nullptr) {
+        if (us_socket_is_closed(SSL, (us_socket_t *) this)) {
+            return false;
+        }
+
+        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
+        HttpContextData<SSL> *httpContextData = ((HttpContext<SSL> *) us_socket_context(SSL, (us_socket_t *) this))->getSocketContextData();
+        int unwritten = httpResponseData->state & (HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_STATUS_CALLED);
+        if (!httpContextData->rawSocketContext || unwritten != HttpResponseData<SSL>::HTTP_RESPONSE_PENDING
+            || httpResponseData->inStream || httpResponseData->onWritable || httpResponseData->isStreamingBody()) {
+            return false;
+        }
+
+        if (httpResponseData->state & HttpResponseData<SSL>::HTTP_IN_REQUEST_HANDLER) {
+            /* HttpContext goes on from there */
+            httpResponseData->state |= HttpResponseData<SSL>::HTTP_UPGRADE_RAW;
+            httpContextData->rawUserData = userData;
+        } else {
+            std::string head = httpResponseData->takeUnparsed();
+            httpContextData->rawSocketContext->open(becomeRaw(userData, false), head);
+        }
+        return true;
     }
 
     /* Immediately terminate this Http response */

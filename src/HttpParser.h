@@ -28,6 +28,7 @@
 #include <climits>
 #include <string_view>
 #include <map>
+#include <utility>
 #include "MoveOnlyFunction.h"
 #include "ChunkedEncoding.h"
 
@@ -667,6 +668,18 @@ private:
     }
 
 public:
+    /* Whether the body of a request is still coming in */
+    bool isStreamingBody() {
+        return remainingStreamingBytes;
+    }
+
+    /* What came in behind the last request and is less than another one. It is the caller's from here on */
+    std::string takeUnparsed() {
+        return std::exchange(fallback, {});
+    }
+
+    /* Returns [0, user], or [error, fullptr], or what the request handler returned in place of user, with how much at
+     * the end of data was not parsed then */
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
         /* This resets BloomFilter by construction, but later we also reset it again.
@@ -719,8 +732,11 @@ public:
 
             // break here on break
             std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<true>(fallback.data(), (unsigned int) fallback.length(), user, reserved, &req, requestHandler, dataHandler);
-            if (consumed.second != user) {
+            if (consumed.second == FULLPTR) {
                 return consumed;
+            }
+            if (consumed.second != user) {
+                return {length - (consumed.first - had), consumed.second};
             }
 
             if (consumed.first) {
@@ -774,8 +790,11 @@ public:
         }
 
         std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<false>(data, length, user, reserved, &req, requestHandler, dataHandler);
-        if (consumed.second != user) {
+        if (consumed.second == FULLPTR) {
             return consumed;
+        }
+        if (consumed.second != user) {
+            return {length - consumed.first, consumed.second};
         }
 
         data += consumed.first;

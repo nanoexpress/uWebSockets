@@ -25,6 +25,7 @@
 #include "HttpResponseData.h"
 #include "AsyncSocket.h"
 #include "WebSocketData.h"
+#include "RawSocket.h"
 
 #include <cstdint>
 #include <cstring>
@@ -190,7 +191,7 @@ private:
                 }
 
                 /* Mark pending request and emit it */
-                httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+                httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_IN_REQUEST_HANDLER;
 
                 /* Mark this response as connectionClose if ancient or connection: close */
                 if (httpRequest->isAncient() || httpRequest->getHeader("connection").length() == 5) {
@@ -227,6 +228,13 @@ private:
 
                 /* We absolutely have to terminate parsing if shutdown */
                 if (us_socket_is_shut_down(SSL, (us_socket_t *) s)) {
+                    return nullptr;
+                }
+
+                /* Upgraded to a raw socket: that is done here, now that nobody holds on to the response */
+                httpResponseData->state &= ~HttpResponseData<SSL>::HTTP_IN_REQUEST_HANDLER;
+                if (httpResponseData->state & HttpResponseData<SSL>::HTTP_UPGRADE_RAW) [[unlikely]] {
+                    httpContextData->upgradedWebSocket = ((HttpResponse<SSL> *) s)->becomeRaw(httpContextData->rawUserData, true);
                     return nullptr;
                 }
 
@@ -329,6 +337,13 @@ private:
 
             /* If we upgraded, check here (differ between nullptr close and nullptr upgrade) */
             if (httpContextData->upgradedWebSocket) {
+                /* A raw socket is opened with what is behind its request */
+                if (httpContextData->rawSocketContext && us_socket_context(SSL, (us_socket_t *) httpContextData->upgradedWebSocket) == httpContextData->rawSocketContext->getSocketContext()) {
+                    auto *rawSocket = (RawSocket<SSL> *) httpContextData->upgradedWebSocket;
+                    httpContextData->upgradedWebSocket = nullptr;
+                    return httpContextData->rawSocketContext->open(rawSocket, {data + length - err, err});
+                }
+
                 /* This path is only for upgraded websockets */
                 AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) httpContextData->upgradedWebSocket;
 

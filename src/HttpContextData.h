@@ -25,6 +25,7 @@
 
 namespace uWS {
 template<bool> struct HttpResponse;
+template<bool> struct RawSocketContext;
 struct HttpRequest;
 
 template <bool SSL>
@@ -49,6 +50,11 @@ private:
     HttpRouter<RouterData> router;
     void *upgradedWebSocket = nullptr;
     bool isParsingHttp = false;
+
+    /* The context of the connections HttpResponse::upgradeRaw takes out of HTTP, if App::raw was called, and what
+     * upgradeRaw was given in the request handler that is running */
+    RawSocketContext<SSL> *rawSocketContext = nullptr;
+    void *rawUserData = nullptr;
 
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;
