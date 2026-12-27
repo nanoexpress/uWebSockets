@@ -140,9 +140,14 @@ public:
         return path;
     }
 
-    /* The target as it came: path and query, or all of http://host/path?query */
+    /* The target as it came: path and query, all of http://host/path?query, or the host:port of CONNECT */
     std::string_view getFullUrl() {
         return std::string_view(headers->value.data(), headers->value.length());
+    }
+
+    /* Whether it asks for a connection to the host:port it names, not for something here (RFC 9110 9.3.6) */
+    bool isTunnel() {
+        return headers->value.front() != '/' && getCaseSensitiveMethod() == "CONNECT";
     }
 
     /* Hack: this should be getMethod */
@@ -303,9 +308,40 @@ private:
         return (void *)p;
     }
 
+    /* Whether this may be in a host, a port and a user (RFC 3986 3.2) */
+    static bool isAuthority(std::string_view authority) {
+        for (char c : authority) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) && std::string_view("-._~!$&'()*+,;=:@[]%").find(c) == std::string_view::npos) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* Whether this is the target of CONNECT: a host and a port (RFC 9112 3.2.3), without a user */
+    static bool isHostAndPort(std::string_view target) {
+        size_t colon = target.rfind(':');
+        if (colon == std::string_view::npos || !colon || target.length() - colon > 6 || target.find('@') != std::string_view::npos) {
+            return false;
+        }
+        unsigned int port = 0;
+        for (char c : target.substr(colon + 1)) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            port = port * 10 + (unsigned int) (c - '0');
+        }
+        return port && port < 65536 && isAuthority(target);
+    }
+
     /* Whether a target that does not begin with / is in one of the other forms a server is sent (RFC 9112 3.2), or
-     * the beginning of one: * for OPTIONS, or an absolute URL, of which what is in front of :// is to be letters */
+     * the beginning of one: * for OPTIONS, the host and port of CONNECT, or an absolute URL, of which what is in front of
+     * :// is to be letters */
     static bool isOtherTarget(std::string_view method, char *target, char *end) {
+        if (method == "CONNECT") {
+            /* Checked once it is all here */
+            return (unsigned char) *target > 32;
+        }
         if (*target == '*') {
             return method == "OPTIONS" && (target + 1 == end || target[1] == 32);
         }
@@ -581,14 +617,17 @@ private:
 
             /* The path of an absolute URL is behind its host, which is left to the app, and / if empty (RFC 9110 4.2.3) */
             req->path = req->headers->value.substr(0, req->querySeparator);
-            if (req->path.front() != '/' && req->path.front() != '*') [[unlikely]] {
+            if (req->isTunnel()) [[unlikely]] {
+                if (!isHostAndPort(req->headers->value)) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
+                }
+                /* It has no path: routes match it as / */
+                req->path = "/";
+            } else if (req->path.front() != '/' && req->path.front() != '*') [[unlikely]] {
                 size_t authority = req->path.find("://") + 3;
                 size_t start = req->path.find('/', authority);
-                /* What may be in the host, the port and a user (RFC 3986 3.2) */
-                for (char c : req->path.substr(authority, start - authority)) {
-                    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) && std::string_view("-._~!$&'()*+,;=:@[]%").find(c) == std::string_view::npos) {
-                        return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
-                    }
+                if (!isAuthority(req->path.substr(authority, start - authority))) {
+                    return {HTTP_ERROR_400_BAD_REQUEST, FULLPTR};
                 }
                 req->path = start == std::string_view::npos ? std::string_view("/") : req->path.substr(start);
             }

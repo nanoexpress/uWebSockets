@@ -545,6 +545,7 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* CONNECT host:port has the path /, and HttpRequest::getFullUrl() is its host:port. It goes to no any() */
     TemplatedApp &&connect(std::string pattern, MoveOnlyFunction<void(HttpResponse<SSL> *, HttpRequest *)> &&handler) {
         if (httpContext) {
             httpContext->onHttp("CONNECT", pattern, std::move(handler));

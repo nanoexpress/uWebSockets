@@ -209,6 +209,13 @@ private:
                 /* Route the method and URL */
                 selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
                 if (!selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl())) {
+                    if (httpRequest->isTunnel()) {
+                        /* Behind the corked responses to the requests before it */
+                        std::string_view response = httpErrorResponses[HTTP_ERROR_400_BAD_REQUEST];
+                        ((AsyncSocket<SSL> *) s)->write(response.data(), (int) response.length());
+                        ((AsyncSocket<SSL> *) s)->uncork();
+                        us_socket_shutdown(SSL, (us_socket_t *) s);
+                    }
                     /* We have to force close this socket as we have no handler for it */
                     us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
                     return nullptr;
@@ -492,8 +499,12 @@ public:
             }
         }
 
-        httpContextData->currentRouter->add(methods, pattern, [handler = std::move(handler), parameterOffsets = std::move(parameterOffsets)](auto *r) mutable {
+        httpContextData->currentRouter->add(methods, pattern, [handler = std::move(handler), parameterOffsets = std::move(parameterOffsets), isAny = method == "*"](auto *r) mutable {
             auto user = r->getUserData();
+            /* A tunnel goes to connect() only: a 200 of any() would say that it is open */
+            if (isAny && user.httpRequest->isTunnel()) {
+                return false;
+            }
             user.httpRequest->setYield(false);
             user.httpRequest->setParameters(r->getParameters());
             user.httpRequest->setParameterOffsets(&parameterOffsets);
