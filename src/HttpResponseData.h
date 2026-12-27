@@ -113,6 +113,10 @@ private:
     /* Current state (content-length sent, status sent, write called, etc */
     int state = 0;
 
+    /* In milliseconds, 0 for never: when the request began that is not all there yet, if that is limited, and by when
+     * the client has to go on, if the next tick of uSockets does not tell. See HttpResponse::expectWithin */
+    int64_t startedAt = 0, expectedBy = 0;
+
 #ifdef UWS_WITH_PROXY
     ProxyParser proxyParser;
 #endif

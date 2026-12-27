@@ -27,6 +27,18 @@ namespace uWS {
 template<bool> struct HttpResponse;
 struct HttpRequest;
 
+/* How long a client may take, in seconds, each 0 for as long as it likes. No time is over early. They all end on a tick of
+ * uSockets, up to 8 seconds late: 6 comes out as 8 to 12 */
+struct HttpTimeouts {
+    /* To begin the first request of a connection, and the next one once a response is sent */
+    unsigned int open = 6, idle = 6;
+    /* To send more of a body, at 16 kB a second, and to take more of a response */
+    unsigned int stall = 6;
+    /* For the head of a request, and for all of it, from its first byte on, or from the opening of a connection that sends
+     * nothing. The client is answered 408 then */
+    unsigned int head = 0, request = 0;
+};
+
 template <bool SSL>
 struct alignas(16) HttpContextData {
     template <bool> friend struct HttpContext;
@@ -49,6 +61,8 @@ private:
     HttpRouter<RouterData> router;
     void *upgradedWebSocket = nullptr;
     bool isParsingHttp = false;
+
+    HttpTimeouts timeouts;
 
     /* If we are main acceptor, distribute to these apps */
     std::vector<void *> childApps;

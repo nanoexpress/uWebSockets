@@ -42,9 +42,6 @@ struct HttpContext {
 private:
     HttpContext() = delete;
 
-    /* Maximum delay allowed until an HTTP connection is terminated due to outstanding request or rejected data (slow loris protection) */
-    static const int HTTP_IDLE_TIMEOUT_S = 10;
-
     /* Minimum allowed receive throughput per second (clients uploading less than 16kB/sec get dropped) */
     static const int HTTP_RECEIVE_THROUGHPUT_BYTES = 16 * 1024;
 
@@ -88,11 +85,14 @@ private:
     HttpContext<SSL> *init() {
         /* Handle socket connections */
         us_socket_context_on_open(SSL, getSocketContext(), [](us_socket_t *s, int /*is_client*/, char *ip, int ip_length) {
-            /* Any connected socket should timeout until it has a request */
-            us_socket_timeout(SSL, s, HTTP_IDLE_TIMEOUT_S);
-
             /* Init socket ext */
-            new (us_socket_ext(SSL, s)) HttpResponseData<SSL>;
+            HttpResponseData<SSL> *httpResponseData = new (us_socket_ext(SSL, s)) HttpResponseData<SSL>;
+
+            /* Any connected socket should timeout until it has a request */
+            if (getSocketContextDataS(s)->timeouts.head) {
+                httpResponseData->startedAt = HttpResponse<SSL>::now();
+            }
+            ((HttpResponse<SSL> *) s)->waitForClient();
 
 #ifdef UWS_REMOTE_ADDRESS_USERSPACE
             /* Copy remote address into per-socket cache for later retrieval */
@@ -157,6 +157,11 @@ private:
 
             HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
 
+            /* The time of the first request counts from its first byte */
+            if (!httpResponseData->state && !httpResponseData->hasPartialHead()) {
+                httpResponseData->startedAt = 0;
+            }
+
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
 
@@ -175,7 +180,7 @@ private:
             auto [err, returnedSocket] = httpResponseData->consumePostPadded(data, (unsigned int) length, s, proxyParser, [httpContextData](void *s, HttpRequest *httpRequest) -> void * {
                 /* For every request we reset the timeout and hang until user makes action */
                 /* Warning: if we are in shutdown state, resetting the timer is a security issue! */
-                us_socket_timeout(SSL, (us_socket_t *) s, 0);
+                ((HttpResponse<SSL> *) s)->expectWithin(0);
 
                 /* Reset httpResponse */
                 HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, (us_socket_t *) s);
@@ -242,26 +247,31 @@ private:
 
                 /* If we have not responded and we have a data handler, we need to timeout to enfore client sending the data */
                 if (!((HttpResponse<SSL> *) s)->hasResponded() && httpResponseData->inStream) {
-                    us_socket_timeout(SSL, (us_socket_t *) s, HTTP_IDLE_TIMEOUT_S);
+                    ((HttpResponse<SSL> *) s)->waitForClient();
                 }
 
                 /* Continue parsing */
                 return s;
 
-            }, [httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+            }, [httpContextData, httpResponseData](void *user, std::string_view data, uint64_t maxRemainingBodyLength) -> void * {
+                /* The request is all there, and has no limit any more */
+                if (maxRemainingBodyLength == 0 && httpResponseData->startedAt) [[unlikely]] {
+                    ((HttpResponse<SSL> *) user)->endRequestLimit();
+                }
+
                 /* We always get an empty chunk even if there is no data */
                 if (httpResponseData->inStream) {
 
                     /* Todo: can this handle timeout for non-post as well? */
                     if (maxRemainingBodyLength == 0) {
                         /* If we just got the last chunk (or empty chunk), disable timeout */
-                        us_socket_timeout(SSL, (struct us_socket_t *) user, 0);
-                    } else {
+                        ((HttpResponse<SSL> *) user)->expectWithin(0);
+                    } else if (unsigned int stall = httpContextData->timeouts.stall) {
                         /* We still have some more data coming in later, so reset timeout */
                         /* Only reset timeout if we got enough bytes (16kb/sec) since last time we reset here */
                         httpResponseData->received_bytes_per_timeout += (unsigned int) data.length();
-                        if (httpResponseData->received_bytes_per_timeout >= HTTP_RECEIVE_THROUGHPUT_BYTES * HTTP_IDLE_TIMEOUT_S) {
-                            us_socket_timeout(SSL, (struct us_socket_t *) user, HTTP_IDLE_TIMEOUT_S);
+                        if (httpResponseData->received_bytes_per_timeout >= (uint64_t) HTTP_RECEIVE_THROUGHPUT_BYTES * (stall + LIBUS_TIMEOUT_GRANULARITY)) {
+                            ((HttpResponse<SSL> *) user)->expectWithin(stall);
                             httpResponseData->received_bytes_per_timeout = 0;
                         }
                     }
@@ -308,8 +318,13 @@ private:
                 auto [written, failed] = ((AsyncSocket<SSL> *) returnedSocket)->uncork();
                 if (failed) {
                     /* All Http sockets timeout by this, and this behavior match the one in HttpResponse::cork */
-                    /* Warning: both HTTP_IDLE_TIMEOUT_S and HTTP_TIMEOUT_S are 10 seconds and both are used the same */
-                    ((AsyncSocket<SSL> *) s)->timeout(HTTP_IDLE_TIMEOUT_S);
+                    ((HttpResponse<SSL> *) s)->waitForClient();
+                }
+
+                if (httpResponseData->isStreamingBody() || httpResponseData->hasPartialHead()) {
+                    ((HttpResponse<SSL> *) s)->waitForRequest();
+                } else if (httpResponseData->startedAt) [[unlikely]] {
+                    ((HttpResponse<SSL> *) s)->endRequestLimit();
                 }
 
                 /* We need to check if we should close this socket here now */
@@ -367,7 +382,7 @@ private:
             /* Ask the developer to write data and return success (true) or failure (false), OR skip sending anything and return success (true). */
             if (httpResponseData->onWritable) {
                 /* We are now writable, so hang timeout again, the user does not have to do anything so we should hang until end or tryEnd rearms timeout */
-                us_socket_timeout(SSL, s, 0);
+                ((HttpResponse<SSL> *) s)->expectWithin(0);
 
                 /* We expect the developer to return whether or not write was successful (true).
                  * If write was never called, the developer should still return true so that we may drain. */
@@ -400,7 +415,7 @@ private:
             }
 
             /* Expect another writable event, or another request within the timeout */
-            asyncSocket->timeout(HTTP_IDLE_TIMEOUT_S);
+            ((HttpResponse<SSL> *) s)->waitForClient();
 
             return s;
         });
@@ -417,8 +432,28 @@ private:
         /* Handle socket timeouts, simply close them so to not confuse client with FIN */
         us_socket_context_on_timeout(SSL, getSocketContext(), [](us_socket_t *s) {
 
-            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
             AsyncSocket<SSL> *asyncSocket = (AsyncSocket<SSL> *) s;
+            HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) asyncSocket->getAsyncSocketData();
+
+            int64_t time = httpResponseData->startedAt || httpResponseData->expectedBy ? HttpResponse<SSL>::now() : 0;
+            if (time && time >= ((HttpResponse<SSL> *) s)->getRequestLimit()) {
+                /* The answer goes behind the responses before this request, and not into one that has begun */
+                int begun = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING | HttpResponseData<SSL>::HTTP_STATUS_CALLED;
+                if ((httpResponseData->state & begun) != begun && !asyncSocket->getBufferedAmount()) {
+                    std::string_view response = httpErrorResponses[HTTP_ERROR_408_REQUEST_TIMEOUT];
+                    us_socket_write(SSL, s, response.data(), (int) response.length(), false);
+                    us_socket_shutdown(SSL, s);
+                }
+                return asyncSocket->close();
+            }
+
+            /* The tick came early, or for the limit of the request alone */
+            if (time && (!httpResponseData->expectedBy || time < httpResponseData->expectedBy)) {
+                ((HttpResponse<SSL> *) s)->setTick(time);
+                return s;
+            }
+
+            /* Force close rather than gracefully shutdown and risk confusing the client with a complete download */
             return asyncSocket->close();
 
         });

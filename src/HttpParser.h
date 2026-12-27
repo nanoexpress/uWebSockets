@@ -667,6 +667,16 @@ private:
     }
 
 public:
+    /* Whether the body of a request is still coming in */
+    bool isStreamingBody() {
+        return remainingStreamingBytes;
+    }
+
+    /* Whether a request has begun to come in, with less than its whole head */
+    bool hasPartialHead() {
+        return fallback.length();
+    }
+
     std::pair<unsigned int, void *> consumePostPadded(char *data, unsigned int length, void *user, void *reserved, MoveOnlyFunction<void *(void *, HttpRequest *)> &&requestHandler, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &&dataHandler) {
 
         /* This resets BloomFilter by construction, but later we also reset it again.
