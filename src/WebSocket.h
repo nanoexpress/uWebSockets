@@ -173,8 +173,8 @@ public:
                     if (compress != CompressFlags::ALREADY_COMPRESSED) {
                         LoopData *loopData = Super::getLoopData();
                         /* Compress using either shared or dedicated deflationStream */
-                        if (webSocketData->deflationStream) {
-                            message = webSocketData->deflationStream->deflate(loopData->zlibContext, message, false);
+                        if (DeflationStream *deflationStream = webSocketData->getDeflationStream()) {
+                            message = deflationStream->deflate(loopData->zlibContext, message, false);
                         } else {
                             message = loopData->deflationStream->deflate(loopData->zlibContext, message, true);
                         }
