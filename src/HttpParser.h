@@ -407,14 +407,25 @@ private:
     /* A larger chunk of a body is not moved to the one before it, see gathersChunks */
     static const size_t MAX_MOVED_CHUNK = 8192;
 
-    /* What came of a head, or of a trailer section, that is not all here */
-    std::string fallback;
+    /* What came of a head, or of a trailer section, that is not all here. Null when nothing did, as on most connections */
+    std::unique_ptr<std::string> fallback;
     /* This guy really has only 30 bits since we reserve two highest bits to chunked encoding parsing state */
     uint64_t remainingStreamingBytes = 0;
     /* Of the chunk whose size was read last */
     unsigned int chunkExtensionLength = 0;
     /* While the data handler is called with the end of a body that has a trailer section */
     const TrailerFields *trailers = nullptr;
+
+    size_t fallbackLength() {
+        return fallback ? fallback->length() : 0;
+    }
+
+    void appendFallback(const char *data, size_t length) {
+        if (!fallback) {
+            fallback = std::make_unique<std::string>();
+        }
+        fallback->append(data, length);
+    }
 
     /* Returns UINT64_MAX on error. Maximum 999999999 is allowed. */
     static uint64_t toUnsignedInteger(std::string_view str) {
@@ -869,18 +880,18 @@ private:
     /* Takes what came of a trailer section, whose lines the chunked decoder has checked, and ends the body once all of it
      * is here. It has the limits of a head. Returns as consumeBody does */
     void *consumeTrailers(std::string_view section, unsigned int &length, void *user, MoveOnlyFunction<void *(void *, std::string_view, uint64_t)> &dataHandler) {
-        if (fallback.length() + section.length() > MAX_FALLBACK_SIZE) {
+        if (fallbackLength() + section.length() > MAX_FALLBACK_SIZE) {
             length = HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE;
             return FULLPTR;
         }
         std::string whole;
-        if (remainingStreamingBytes || fallback.length()) {
-            fallback.append(section);
+        if (remainingStreamingBytes || fallbackLength()) {
+            appendFallback(section.data(), section.length());
             if (remainingStreamingBytes) {
                 return user;
             }
-            whole = std::move(fallback);
-            fallback.clear();
+            whole = std::move(*fallback);
+            fallback.reset();
             section = whole;
         }
 
@@ -961,7 +972,7 @@ private:
         data = (char *) dataToConsume.data();
         length = (unsigned int) dataToConsume.length();
         /* Mostly it is the empty line alone, in one piece */
-        if (trailerSection && (remainingStreamingBytes || data - trailerSection != 2 || fallback.length())) [[unlikely]] {
+        if (trailerSection && (remainingStreamingBytes || data - trailerSection != 2 || fallbackLength())) [[unlikely]] {
             return consumeTrailers({trailerSection, (size_t) (data - trailerSection)}, length, user, dataHandler);
         }
         return remainingStreamingBytes ? user : dataHandler(user, {}, 0);
@@ -1189,12 +1200,12 @@ public:
 
     /* Whether a request has begun to come in, with less than its whole head */
     bool hasPartialHead() {
-        return fallback.length();
+        return fallbackLength();
     }
 
     /* Whether a request would be cut short if nothing more came: empty lines in front of one are none (RFC 9112 2.2) */
     bool isInsideRequest() {
-        return isStreamingBody() || fallback.find_first_not_of("\r\n") != std::string::npos;
+        return isStreamingBody() || (fallback && fallback->find_first_not_of("\r\n") != std::string::npos);
     }
 
     /* Returns [0, user], or [how much at the end of data was not parsed, what a handler returned in place of it or pauseptr],
@@ -1208,18 +1219,18 @@ public:
             if (returnedUser != user) {
                 return {length, returnedUser};
             }
-        } else if (fallback.length()) {
-            unsigned int had = (unsigned int) fallback.length();
+        } else if (fallbackLength()) {
+            unsigned int had = (unsigned int) fallback->length();
 
-            size_t maxCopyDistance = std::min<size_t>(MAX_FALLBACK_SIZE - fallback.length(), (size_t) length);
+            size_t maxCopyDistance = std::min<size_t>(MAX_FALLBACK_SIZE - fallback->length(), (size_t) length);
 
             /* We don't want fallback to be short string optimized, since we want to move it */
-            fallback.reserve(fallback.length() + maxCopyDistance + std::max<unsigned int>(MINIMUM_HTTP_POST_PADDING, sizeof(std::string)));
-            fallback.append(data, maxCopyDistance);
+            fallback->reserve(fallback->length() + maxCopyDistance + std::max<unsigned int>(MINIMUM_HTTP_POST_PADDING, sizeof(std::string)));
+            fallback->append(data, maxCopyDistance);
 
             /* The request points into this, also after its handler has closed the socket and this parser is gone */
-            std::string head = std::move(fallback);
-            fallback.clear();
+            std::string head = std::move(*fallback);
+            fallback.reset();
 
             // break here on break
             std::pair<unsigned int, void *> consumed = fenceAndConsumePostPadded<true>(head.data(), (unsigned int) head.length(), user, reserved, &req, requestHandler, dataHandler);
@@ -1250,7 +1261,7 @@ public:
                 if (head.length() == MAX_FALLBACK_SIZE) {
                     return {HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE, FULLPTR};
                 }
-                fallback = std::move(head);
+                fallback = std::make_unique<std::string>(std::move(head));
                 return {0, user};
             }
         }
@@ -1268,7 +1279,7 @@ public:
 
         if (length) {
             if (length < MAX_FALLBACK_SIZE) {
-                fallback.append(data, length);
+                appendFallback(data, length);
             } else {
                 return {HTTP_ERROR_431_REQUEST_HEADER_FIELDS_TOO_LARGE, FULLPTR};
             }
