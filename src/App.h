@@ -180,6 +180,14 @@ public:
         return std::move(static_cast<TemplatedApp &&>(*this));
     }
 
+    /* Whether requests whose Expect has anything but 100-continue go to their handlers, which then answer 417 or do what is
+     * expected. If not, as it is at first, they are answered 417 and the connection is closed */
+    TemplatedApp &&leaveExpectations(bool leave = true) {
+        httpContext->getSocketContextData()->leavesExpectations = leave;
+
+        return std::move(static_cast<TemplatedApp &&>(*this));
+    }
+
     /* Same as publish, but takes a prepared message */
     bool publishPrepared(std::string_view topic, PreparedMessage &preparedMessage) {
         if (!topicTree) {

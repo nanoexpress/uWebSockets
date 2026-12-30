@@ -284,14 +284,32 @@ public:
         return std::string_view(nullptr, 0);
     }
 
-    /* Whether one of the Expect fields holds 100-continue, a list in any case (RFC 9110 10.1.1) */
-    bool expectsContinue() {
+    enum Expectation {
+        EXPECTS_NOTHING,
+        EXPECTS_CONTINUE,
+        /* Something that nobody here can meet, with 100-continue or without */
+        EXPECTS_OTHER
+    };
+
+    /* What the Expect fields ask for: together they are one list of tokens in any case, where empty items do not count
+     * (RFC 9110 10.1.1, 5.6.1) */
+    UWS_HTTP_NOINLINE Expectation getExpectation() {
+        Expectation expectation = EXPECTS_NOTHING;
         for (Header *h = headers; (++h)->key.length(); ) {
-            if (h->key == "expect" && hasToken(h->value, "100-continue")) {
-                return true;
+            if (h->key != "expect") {
+                continue;
+            }
+            for (std::string_view list = h->value; list.length(); ) {
+                std::string_view item = list.substr(0, list.find(','));
+                list.remove_prefix(std::min(item.length() + 1, list.length()));
+                if (hasToken(item, "100-continue")) {
+                    expectation = EXPECTS_CONTINUE;
+                } else if (item.find_first_not_of(" \t") != std::string_view::npos) {
+                    return EXPECTS_OTHER;
+                }
             }
         }
-        return false;
+        return expectation;
     }
 
     /* The path, which is what routes match */
