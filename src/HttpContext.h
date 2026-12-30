@@ -226,7 +226,6 @@ private:
 
             /* Cork this socket */
             ((AsyncSocket<SSL> *) s)->cork();
-            ((AsyncSocket<SSL> *) s)->getLoopData()->responseOffset = 0;
 
             /* Mark that we are inside the parser now */
             httpContextData->parsedSocket = s;
@@ -293,7 +292,7 @@ private:
                         return nullptr;
                     }
                     /* We have to force close this socket as we have no handler for it */
-                    us_socket_close(SSL, (us_socket_t *) s, 0, nullptr);
+                    ((HttpResponse<SSL> *) s)->close();
                     return nullptr;
                 }
 
@@ -611,6 +610,11 @@ private:
             /* The tick came early, or for the limit of the request alone */
             if (time && (!httpResponseData->expectedBy || time < httpResponseData->expectedBy)) {
                 ((HttpResponse<SSL> *) s)->setTick(time);
+                return s;
+            }
+
+            if (((HttpResponse<SSL> *) s)->isTaking()) {
+                ((HttpResponse<SSL> *) s)->waitForClient();
                 return s;
             }
 
