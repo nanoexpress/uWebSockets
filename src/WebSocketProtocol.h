@@ -435,6 +435,7 @@ protected:
             /* A destination 14 bytes back overlaps the source at a distance the compiler does not
              * vectorize word by word. Reading four words before storing any of them is the same
              * bytes in a shape it does */
+            #pragma GCC unroll 2
             for (; n >= 4; n -= 4) {
                 uint64_t loaded[4];
                 memcpy(loaded, src, 32);
