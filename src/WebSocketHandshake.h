@@ -24,9 +24,10 @@
 namespace uWS {
 
 struct WebSocketHandshake {
+    /* Always inlined, so that the compiler folds the second block, which is the same for every key */
     template <int N, typename T>
     struct static_for {
-        void operator()(uint32_t *a, uint32_t *b) {
+        [[gnu::always_inline]] void operator()(uint32_t *a, uint32_t *b) {
             static_for<N - 1, T>()(a, b);
             T::template f<N - 1>(a, b);
         }
@@ -34,7 +35,7 @@ struct WebSocketHandshake {
 
     template <typename T>
     struct static_for<0, T> {
-        void operator()(uint32_t */*a*/, uint32_t */*hash*/) {}
+        [[gnu::always_inline]] void operator()(uint32_t */*a*/, uint32_t */*hash*/) {}
     };
 
     static inline uint32_t rol(uint32_t value, size_t bits) {return (value << bits) | (value >> (32 - bits));}
@@ -88,7 +89,7 @@ struct WebSocketHandshake {
         }
     };
 
-    static inline void sha1(uint32_t hash[5], uint32_t b[16]) {
+    [[gnu::always_inline]] static inline void sha1(uint32_t hash[5], uint32_t b[16]) {
         uint32_t a[5] = {hash[4], hash[3], hash[2], hash[1], hash[0]};
         static_for<16, Sha1Loop1>()(a, b);
         static_for<4, Sha1Loop2>()(a, b);

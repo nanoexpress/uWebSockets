@@ -352,7 +352,7 @@ public:
 
         /* Push this message and return with success */
         if (referencedMessage) {
-            outgoingMessages.emplace_back(message);
+            outgoingMessages.emplace_back(std::move(message));
         }
 
         /* Success if someone wants it */

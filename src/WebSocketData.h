@@ -35,7 +35,10 @@ struct WebSocketData : AsyncSocketData<false>, WebSocketState<true> {
     template <bool> friend struct HttpContext;
 private:
     std::string fragmentBuffer;
-    unsigned int controlTipLength = 0;
+    /* Of one control frame, at most 125 bytes */
+    uint16_t controlTipLength = 0;
+    /* What was negotiated, or DISABLED */
+    CompressOptions compressOptions;
     bool isShuttingDown = 0;
     bool hasTimedOut = false;
     enum CompressionStatus : char {
@@ -44,26 +47,32 @@ private:
         COMPRESSED_FRAME
     } compressionStatus;
 
-    /* We might have a dedicated compressor */
+    /* We might have a dedicated compressor and / or a dedicated decompressor. Each takes tens of kilobytes, so it is
+     * made for the first message that needs it */
     DeflationStream *deflationStream = nullptr;
-    /* And / or a dedicated decompressor */
     InflationStream *inflationStream = nullptr;
+
+    /* Null when the shared one is to be used */
+    DeflationStream *getDeflationStream() {
+        if (!deflationStream && compressOptions && (compressOptions & CompressOptions::_COMPRESSOR_MASK) != CompressOptions::SHARED_COMPRESSOR) {
+            deflationStream = new DeflationStream(compressOptions);
+        }
+        return deflationStream;
+    }
+
+    InflationStream *getInflationStream() {
+        if (!inflationStream && compressOptions && (compressOptions & CompressOptions::_DECOMPRESSOR_MASK) != CompressOptions::SHARED_DECOMPRESSOR) {
+            inflationStream = new InflationStream(compressOptions);
+        }
+        return inflationStream;
+    }
 
     /* We could be a subscriber */
     Subscriber *subscriber = nullptr;
 public:
-    WebSocketData(bool perMessageDeflate, CompressOptions compressOptions, BackPressure &&backpressure) : AsyncSocketData<false>(std::move(backpressure)), WebSocketState<true>() {
+    WebSocketData(bool perMessageDeflate, CompressOptions compressOptions, BackPressure &&backpressure) : AsyncSocketData<false>(std::move(backpressure)), WebSocketState<true>(),
+        compressOptions(perMessageDeflate ? compressOptions : CompressOptions::DISABLED) {
         compressionStatus = perMessageDeflate ? ENABLED : DISABLED;
-
-        /* Initialize the dedicated sliding window(s) */
-        if (perMessageDeflate) {
-            if ((compressOptions & CompressOptions::_COMPRESSOR_MASK) != CompressOptions::SHARED_COMPRESSOR) {
-                deflationStream = new DeflationStream(compressOptions);
-            }
-            if ((compressOptions & CompressOptions::_DECOMPRESSOR_MASK) != CompressOptions::SHARED_DECOMPRESSOR) {
-                inflationStream = new InflationStream(compressOptions);
-            }
-        }
     }
 
     ~WebSocketData() {
