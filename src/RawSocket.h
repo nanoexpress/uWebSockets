@@ -123,6 +123,21 @@ public:
         return total;
     }
 
+    /* The same for two pieces too long for the cork buffer: they leave with one send when nothing is to go before them */
+    size_t write(std::string_view first, std::string_view second) {
+        if constexpr (!SSL) {
+            RawSocketData<SSL> *data = getRawSocketData();
+            bool isFirst = !data->buffer.length() && !(Super::isCorked() && Super::getLoopData()->corkOffset);
+            if (isFirst && first.length() + second.length() <= INT_MAX) {
+                int written = us_socket_write2(0, (us_socket_t *) this, first.data(), (int) first.length(), second.data(), (int) second.length());
+                data->bytesSent += (unsigned int) written;
+                return (size_t) written;
+            }
+        }
+        size_t written = write(first);
+        return written == first.length() ? written + write(second) : written;
+    }
+
     /* Sends the writes of the handler as one, as far as the cork buffer is free */
     template <typename F>
     void cork(F &&handler) {

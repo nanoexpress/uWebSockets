@@ -86,23 +86,6 @@ private:
         return (head == expectedHead) & ((tail | 0x2020202020202020ULL) == expectedTail);
     }
 
-    /* The socket is corked for all the requests of a read, until a response does not fit the cork buffer and sends it
-     * off. Each request behind that one is corked for its own handler, else every write of it would be a send of its
-     * own. What closes the connection meanwhile sends the buffer first, see corkedAgain. Rare, so out of line */
-    template <typename ROUTER>
-    UWS_HTTP_NOINLINE static bool routeCorkedAgain(us_socket_t *s, ROUTER *router, HttpRequest *httpRequest) {
-        LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
-        bool routed = false;
-        auto route = [&]() {
-            routed = router->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl());
-        };
-        loopData->corkedAgain = s;
-        /* A reference, which cork() keeps without an allocation */
-        ((HttpResponse<SSL> *) s)->cork(std::ref(route));
-        loopData->corkedAgain = nullptr;
-        return routed;
-    }
-
     /* Stop reading the socket while it holds more than the head of a request: TCP then holds the client back */
     static void throttleHeld(us_socket_t *s) {
         HttpResponseData<SSL> *httpResponseData = (HttpResponseData<SSL> *) us_socket_ext(SSL, s);
@@ -251,6 +234,12 @@ private:
                 /* Mark pending request and emit it */
                 httpResponseData->state = HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
                 LoopData *loopData = ((AsyncSocket<SSL> *) s)->getLoopData();
+                /* A response in front that did not fit the cork buffer has sent it: this one and those behind it are to go as
+                 * one again. What closes the connection meanwhile sends the buffer first, see corkedAgain */
+                if (!loopData->corkedSocket) [[unlikely]] {
+                    loopData->corkedSocket = loopData->corkedAgain = s;
+                    loopData->isCorkedAgainSSL = SSL;
+                }
                 loopData->responseOffset = loopData->corkOffset;
 
                 if (httpRequest->getCaseSensitiveMethod() == "HEAD") {
@@ -280,13 +269,7 @@ private:
 
                 /* Route the method and URL */
                 selectedRouter->getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
-                bool routed;
-                if (((AsyncSocket<SSL> *) s)->canCork()) [[unlikely]] {
-                    routed = routeCorkedAgain((us_socket_t *) s, selectedRouter, httpRequest);
-                } else {
-                    routed = selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl());
-                }
-                if (!routed) {
+                if (!selectedRouter->route(httpRequest->getCaseSensitiveMethod(), httpRequest->getUrl())) {
                     if (httpRequest->isTunnel()) {
                         refuse((us_socket_t *) s, HTTP_ERROR_400_BAD_REQUEST);
                         return nullptr;
