@@ -110,13 +110,11 @@ public:
             return {};
         }
 
-        if ((getFamily() & 0xf0) >> 4 == 1) {
-            /* Family 1 is INET4 */
-            return source->addr.ipv4_addr.src_port;
-        } else {
-            /* Family 2 is INET6 */
-            return source->addr.ipv6_addr.src_port;
-        }
+        /* The header carries the port in network byte order, as the bytes came */
+        const unsigned char *port = (const unsigned char *) ((getFamily() & 0xf0) >> 4 == 1
+            ? &source->addr.ipv4_addr.src_port /* Family 1 is INET4 */
+            : &source->addr.ipv6_addr.src_port /* Family 2 is INET6 */);
+        return (unsigned int) port[0] << 8 | port[1];
     }
 
     /* Returns [done, consumed] where done = false on failure */

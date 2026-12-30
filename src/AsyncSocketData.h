@@ -19,69 +19,72 @@
 #define UWS_ASYNCSOCKETDATA_H
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace uWS {
 
 struct BackPressure {
-    std::string buffer;
-    unsigned int pendingRemoval = 0;
-    /* What was sent and is no longer counted stays in front until room is needed behind it: to move the rest down at
-     * every drain copied a body of 1 MB several times over, for a client that takes it slowly */
-    size_t removed = 0;
-    BackPressure(BackPressure &&other) {
-        buffer = std::move(other.buffer);
-        pendingRemoval = other.pendingRemoval;
-        removed = other.removed;
+private:
+    struct Storage {
+        std::string buffer;
+        unsigned int pendingRemoval = 0;
+        /* What was sent and is no longer counted stays in front until room is needed behind it: to move the rest down at
+         * every drain copied a body of 1 MB several times over, for a client that takes it slowly */
+        size_t removed = 0;
+    };
+
+    /* Null while nothing waits, as on most sockets */
+    std::unique_ptr<Storage> storage;
+
+    /* Before the buffer grows by length: rather than into a larger one, what waits moves down to its start */
+    Storage &makeRoom(size_t length) {
+        if (!storage) {
+            storage = std::make_unique<Storage>();
+        } else if (storage->removed && storage->buffer.length() + length > storage->buffer.capacity()) {
+            storage->buffer.erase(0, storage->removed);
+            storage->removed = 0;
+        }
+        return *storage;
     }
-    BackPressure() = default;
+
+public:
     void append(const char *data, size_t length) {
-        makeRoom(length);
-        buffer.append(data, length);
+        makeRoom(length).buffer.append(data, length);
     }
+    /* Only with something in it */
     void erase(unsigned int length) {
-        pendingRemoval += length;
+        storage->pendingRemoval += length;
         /* Always erase a minimum of 1/32th the current backpressure */
-        if (pendingRemoval > (totalLength() >> 5)) {
-            removed += pendingRemoval;
-            pendingRemoval = 0;
+        if (storage->pendingRemoval > (totalLength() >> 5)) {
+            storage->removed += storage->pendingRemoval;
+            storage->pendingRemoval = 0;
         }
     }
     size_t length() {
-        return totalLength() - pendingRemoval;
+        return storage ? totalLength() - storage->pendingRemoval : 0;
     }
     /* Only used in AsyncSocket::write - what about replacing it with the other functions like erase(length())? */
     void clear() {
-        pendingRemoval = 0;
-        removed = 0;
-        buffer.clear();
-        buffer.shrink_to_fit();
+        storage.reset();
     }
     /* Only used by AsyncSocket::write (optionally) before append */
     void reserve(size_t length) {
-        makeRoom(length - this->length());
-        buffer.reserve(length + pendingRemoval + removed);
+        Storage &s = makeRoom(length - this->length());
+        s.buffer.reserve(length + s.pendingRemoval + s.removed);
     }
     /* Only used by getSendBuffer as last resort */
     void resize(size_t length) {
-        makeRoom(length - this->length());
-        buffer.resize(length + pendingRemoval + removed);
+        Storage &s = makeRoom(length - this->length());
+        s.buffer.resize(length + s.pendingRemoval + s.removed);
     }
+    /* Null when nothing was put in */
     const char *data() {
-        return buffer.data() + removed + pendingRemoval;
+        return storage ? storage->buffer.data() + storage->removed + storage->pendingRemoval : nullptr;
     }
     /* The total length, incuding pending removal */
     size_t totalLength() {
-        return buffer.length() - removed;
-    }
-
-private:
-    /* Before the buffer grows by length: rather than into a larger one, what waits moves down to its start */
-    void makeRoom(size_t length) {
-        if (removed && buffer.length() + length > buffer.capacity()) {
-            buffer.erase(0, removed);
-            removed = 0;
-        }
+        return storage ? storage->buffer.length() - storage->removed : 0;
     }
 };
 
